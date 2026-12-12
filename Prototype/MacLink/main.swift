@@ -1,0 +1,198 @@
+import Foundation
+import Network
+
+// nothering-p2p-link: the Mac's end of the link to the iPhone's proxy.
+//
+// It finds the iPhone by Bonjour, over peer-to-peer Wi-Fi (no cable, no shared network) or over
+// the cable's own network interface when the iPhone is plugged in, and serves it on a local
+// port. Anything that speaks SOCKS5 to 127.0.0.1:<port> then goes out through the iPhone: TCP
+// (CONNECT) passed straight on, UDP (UDP ASSOCIATE) translated to the framing its proxy takes.
+//
+//   nothering-p2p-link --secret-file PATH [--port 11081] [--state-file PATH] [--wireless-only]
+//
+//   --state-file     write what the link is doing, as JSON, about once a second (for the menu bar monitor)
+//   --wireless-only  keep off the cable's interface, to test the radio while plugged in
+
+func fail(_ message: String) -> Never {
+  FileHandle.standardError.write(Data((message + "\n").utf8))
+  exit(64)
+}
+
+func log(_ message: String) {
+  let stamp = ISO8601DateFormatter().string(from: Date())
+  FileHandle.standardError.write(Data("[\(stamp)] \(message)\n".utf8))
+}
+
+var port: UInt16 = 11081
+var secretFile: String?
+var stateFile: String?
+var wirelessOnly = false
+var arguments = Array(CommandLine.arguments.dropFirst())
+while !arguments.isEmpty {
+  let argument = arguments.removeFirst()
+  switch argument {
+  case "--port":
+    guard let value = arguments.first.flatMap({ UInt16($0) }) else { fail("--port needs a number") }
+    port = value
+    arguments.removeFirst()
+  case "--secret-file":
+    guard let value = arguments.first else { fail("--secret-file needs a path") }
+    secretFile = (value as NSString).expandingTildeInPath
+    arguments.removeFirst()
+  case "--state-file":
+    guard let value = arguments.first else { fail("--state-file needs a path") }
+    stateFile = (value as NSString).expandingTildeInPath
+    arguments.removeFirst()
+  case "--wireless-only":
+    wirelessOnly = true
+  default:
+    fail("usage: nothering-p2p-link --secret-file PATH [--port 11081] [--state-file PATH] [--wireless-only]")
+  }
+}
+guard let secretFile, let raw = try? String(contentsOfFile: secretFile, encoding: .utf8) else {
+  fail("can't read the secret file")
+}
+let secret = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+guard !secret.isEmpty else { fail("the secret file is empty") }
+
+// Which way to reach the iPhone, as the menu bar app's setting says: a one-word file, absent for auto.
+let viaFile = "/Users/Shared/nothering-link.via"
+func readVia() -> String {
+  let word = (try? String(contentsOfFile: viaFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  return ["cable", "wireless"].contains(word) ? word : "auto"
+}
+let via = wirelessOnly ? "wireless" : readVia()
+if via != "auto" { log("reaching the iPhone by \(via) only") }
+
+let queue = DispatchQueue(label: "nothering.p2p.link")
+PeerTransport.onFailure = { log($0) }
+
+var phones: [NWEndpoint] = []
+// Bonjour drops the iPhone for a moment whenever the Mac's DNS settings change, which is exactly
+// when the link gets used. So the last iPhone seen stays usable for a short while after it vanishes.
+var lastPhone: NWEndpoint?
+var lastSeen = Date.distantPast
+let grace: TimeInterval = 20
+
+var pipes: [ObjectIdentifier: ClientSession] = [:]
+/// What carried the most recent connection, and when: the link has no carrier until it's used.
+var carrier: PeerTransport.Carrier?
+var carrierSeen = Date.distantPast
+var bytesUp: UInt64 = 0
+var bytesDown: UInt64 = 0
+var connections: UInt64 = 0
+
+// Look for the iPhone's service, on peer-to-peer Wi-Fi as well as any network or cable both are on.
+let browseParameters = NWParameters()
+browseParameters.includePeerToPeer = via != "cable" // cable only: leave the peer-to-peer radio alone
+let browser = NWBrowser(for: .bonjour(type: PeerTransport.serviceType, domain: nil), using: browseParameters)
+browser.browseResultsChangedHandler = { results, _ in
+  let found = results.map(\.endpoint)
+  if found.isEmpty != phones.isEmpty {
+    log(found.isEmpty ? "iPhone out of sight" : "iPhone in sight")
+  }
+  phones = found
+  if let phone = found.first {
+    lastPhone = phone
+    lastSeen = Date()
+  } else if lastPhone != nil {
+    lastSeen = Date() // the grace period starts when it vanishes
+  }
+}
+browser.stateUpdateHandler = { state in
+  if case .failed(let error) = state {
+    log("browsing failed: \(error)")
+    exit(1) // launchd starts it again
+  }
+}
+browser.start(queue: queue)
+
+// Serve it on loopback only.
+let localParameters = NWParameters.tcp
+localParameters.allowLocalEndpointReuse = true
+localParameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
+let listener: NWListener
+do {
+  listener = try NWListener(using: localParameters)
+} catch {
+  fail("can't listen on 127.0.0.1:\(port): \(error)")
+}
+listener.newConnectionHandler = { client in
+  guard let phone = phones.first ?? (Date().timeIntervalSince(lastSeen) < grace ? lastPhone : nil) else {
+    client.cancel()
+    return
+  }
+  let peer = NWConnection(to: phone, using: PeerTransport.parameters(secret: secret, wirelessOnly: via == "wireless", cableOnly: via == "cable"))
+  var id: ObjectIdentifier?
+  let pipe = ClientSession(client: client, peer: peer, queue: queue) {
+    if let id { pipes[id] = nil }
+  }
+  id = ObjectIdentifier(pipe)
+  pipes[ObjectIdentifier(pipe)] = pipe
+  pipe.onReady = { peer in
+    connections += 1
+    carrierSeen = Date()
+    let now = PeerTransport.carrier(of: peer)
+    if now != carrier, let now {
+      log("link carried by \(now.rawValue)")
+    }
+    carrier = now ?? carrier
+  }
+  pipe.onBytes = { towardsPhone, count in
+    if towardsPhone { bytesUp += UInt64(count) } else { bytesDown += UInt64(count) }
+  }
+  pipe.start()
+}
+listener.stateUpdateHandler = { state in
+  switch state {
+  case .ready:
+    log("serving the iPhone's proxy on 127.0.0.1:\(port)")
+  case .failed(let error):
+    log("local listener failed: \(error)")
+    exit(1)
+  default:
+    break
+  }
+}
+listener.start(queue: queue)
+
+// The setting changed: start over with it. The helper starts the link again within seconds.
+let viaTimer = DispatchSource.makeTimerSource(queue: queue)
+viaTimer.schedule(deadline: .now() + 2, repeating: 2)
+viaTimer.setEventHandler {
+  if !wirelessOnly, readVia() != via {
+    log("the connect-via setting changed: restarting")
+    exit(0)
+  }
+}
+viaTimer.resume()
+
+// Say what the link is doing, for the menu bar monitor and `tun status`.
+var stateTimer: DispatchSourceTimer? // kept here: a timer nothing holds on to stops
+if let stateFile {
+  let timer = DispatchSource.makeTimerSource(queue: queue)
+  stateTimer = timer
+  timer.schedule(deadline: .now(), repeating: 1)
+  timer.setEventHandler {
+    let inSight = !phones.isEmpty
+    // A carrier is only as fresh as the last connection it carried.
+    let current = Date().timeIntervalSince(carrierSeen) < 30 ? carrier?.rawValue ?? "" : ""
+    let state: [String: Any] = [
+      "updated": Date().timeIntervalSince1970,
+      "inSight": inSight,
+      "carrier": current,
+      "active": pipes.count,
+      "connections": connections,
+      "up": bytesUp,
+      "down": bytesDown,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]) else { return }
+    let url = URL(fileURLWithPath: stateFile)
+    try? data.write(to: url, options: .atomic)
+    // Readable by the person at the screen even when root wrote it.
+    chmod(stateFile, 0o644)
+  }
+  timer.resume()
+}
+
+dispatchMain()
