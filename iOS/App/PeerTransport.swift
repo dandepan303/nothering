@@ -10,8 +10,18 @@ enum PeerTransport {
 
   /// Where connection failures are reported, when someone is listening.
   static var onFailure: ((String) -> Void)?
-  /// Called with each connection of a pipe once both ends are up, for whoever wants to know the path taken.
-  static var onReady: ((NWConnection) -> Void)?
+  /// What carries a peer connection: the radio, or the cable of a plugged-in iPhone, whose own
+  /// network interface Bonjour also reaches.
+  enum Carrier: String {
+    case wireless
+    case cable
+  }
+
+  static func carrier(of connection: NWConnection) -> Carrier? {
+    guard let interface = connection.currentPath?.availableInterfaces.first else { return nil }
+    if interface.name.hasPrefix("awdl") || interface.type == .wifi { return .wireless }
+    return .cable
+  }
 
   /// TCP over peer-to-peer Wi-Fi, wrapped in TLS keyed by a shared secret. The radio is open to
   /// anyone nearby, so only a peer holding the secret gets a connection, and nobody else can read it.
@@ -51,6 +61,10 @@ final class PeerPipe {
   private var closed = false
   private var finishedDirections = 0
   private var connectTimeout: DispatchWorkItem?
+  /// Called once both ends are connected.
+  var onReady: (() -> Void)?
+  /// Called with each chunk copied: whether it went from the first connection to the second, and its size.
+  var onBytes: ((Bool, Int) -> Void)?
 
   init(_ a: NWConnection, _ b: NWConnection, queue: DispatchQueue, onClose: @escaping () -> Void) {
     self.a = a
@@ -69,8 +83,7 @@ final class PeerPipe {
           ready += 1
           if ready == 2 {
             self.connectTimeout?.cancel()
-            PeerTransport.onReady?(self.a)
-            PeerTransport.onReady?(self.b)
+            self.onReady?()
             self.pump(from: self.a, to: self.b)
             self.pump(from: self.b, to: self.a)
           }
@@ -107,6 +120,7 @@ final class PeerPipe {
     source.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
       guard let self, !self.closed else { return }
       if let data, !data.isEmpty {
+        self.onBytes?(source === self.a, data.count)
         sink.send(content: data, completion: .contentProcessed { [weak self] sendError in
           guard let self, !self.closed else { return }
           if sendError != nil || error != nil {

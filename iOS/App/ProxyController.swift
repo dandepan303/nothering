@@ -19,6 +19,8 @@ final class ProxyController {
   private(set) var samples: [ThroughputSample] = []
   /// Links the Mac had a connection on within the last `linkTimeout`.
   private(set) var macLinks: Set<ProxyServer.Link> = []
+  /// Whether the Mac came in over peer-to-peer Wi-Fi within the last `linkTimeout`.
+  private(set) var macIsWireless = false
   /// Lifetime traffic, kept across launches.
   private(set) var usage = ProxyController.loadUsage()
   /// Bytes relayed since the proxy last started, kept across launches so the last session stays visible.
@@ -39,6 +41,9 @@ final class ProxyController {
   private var sampleIndex = 0
   private var lastSampledAt = ContinuousClock.now
   private var linkSeenAt: [ProxyServer.Link: ContinuousClock.Instant] = [:]
+  /// The most USB connections seen that didn't come through the peer link.
+  private var directUSBPeak = 0
+  private var peerCableSeenAt: ContinuousClock.Instant?
   private let keeper = BackgroundKeeper()
   /// The cable-free way in: peer-to-peer Wi-Fi, piped to the proxy's own port.
   private let peerLink = PeerLink(secret: PeerSecret.value)
@@ -47,6 +52,7 @@ final class ProxyController {
 
   /// Whether the user left the proxy on, so a relaunch after iOS terminated the app starts it again.
   private static let wasRunningKey = "wasRunning"
+  private static let stoppedByHandKey = "stoppedByHand"
   private static let usageKey = "usageLog"
   private static let sessionUsageKey = "sessionUsage"
   /// Saving every tick would rewrite defaults each second; a crash loses at most this many seconds of traffic.
@@ -70,8 +76,9 @@ final class ProxyController {
     sessionUsage &+= up &+ down
   }
 
+  /// The proxy comes on with the app, unless it was turned off by hand last time.
   var shouldRestore: Bool {
-    UserDefaults.standard.bool(forKey: Self.wasRunningKey)
+    !UserDefaults.standard.bool(forKey: Self.stoppedByHandKey)
   }
 
   init() {
@@ -112,6 +119,7 @@ final class ProxyController {
 
   func toggle() async {
     if isRunning {
+      UserDefaults.standard.set(true, forKey: Self.stoppedByHandKey)
       stop()
     } else {
       await start()
@@ -140,7 +148,11 @@ final class ProxyController {
     stats = ProxyServer.Stats()
     samples = []
     macLinks = []
+    macIsWireless = false
     linkSeenAt = [:]
+    directUSBPeak = 0
+    peerCableSeenAt = nil
+    UserDefaults.standard.set(false, forKey: Self.stoppedByHandKey)
     sessionUsage = 0
     saveUsage()
     let startedAt = Date.now
@@ -215,17 +227,24 @@ final class ProxyController {
   /// Counts only connections opened since the last refresh, not open ones: a Mac that vanished without
   /// a FIN leaves its event stream open forever, while a live Mac opens a probe every 10 seconds.
   private func refreshMacLinks(previous: ProxyServer.Stats, now: ContinuousClock.Instant) {
-    if stats.totalUSBConnections > previous.totalUSBConnections {
+    // The peer link's connections reach the proxy on loopback, where it counts them as USB.
+    // What's left over came through usbmux; a peer connection carried by the cable is USB too.
+    let peer = peerLink.snapshot()
+    let directUSB = stats.totalUSBConnections - peer.accepted
+    if directUSB > directUSBPeak {
+      directUSBPeak = directUSB
+      linkSeenAt[.usb] = now
+    }
+    if peer.cableSeenAt != peerCableSeenAt {
+      peerCableSeenAt = peer.cableSeenAt
       linkSeenAt[.usb] = now
     }
     if stats.totalHotspotConnections > previous.totalHotspotConnections {
       linkSeenAt[.hotspot] = now
     }
-    let hadLinks = !macLinks.isEmpty
     macLinks = Set(linkSeenAt.filter { now - $0.value < Self.linkTimeout }.keys)
-    // Keeping the silent audio running with no client drains the battery, so turn off once the last Mac leaves.
-    if hadLinks, macLinks.isEmpty {
-      stop()
-    }
+    macIsWireless = peer.wirelessSeenAt.map { now - $0 < Self.linkTimeout } ?? false
+    // Upstream turns the proxy off here once the last Mac leaves, to save battery. This fork keeps
+    // it on, so a Mac that comes back later finds it without anyone opening the app.
   }
 }

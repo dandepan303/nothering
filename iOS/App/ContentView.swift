@@ -175,7 +175,7 @@ private struct StatusCard: View {
             .foregroundStyle(.secondary)
             .opacity(controller.isRunning ? 0 : 1)
             .accessibilityHidden(controller.isRunning)
-          MacLinkLabel(links: controller.macLinks)
+          MacLinkLabel(links: controller.macLinks, wireless: controller.macIsWireless)
             .opacity(controller.isRunning ? 1 : 0)
             .accessibilityHidden(!controller.isRunning)
         }
@@ -273,6 +273,7 @@ private struct PulseRing: View {
 
 private struct MacLinkLabel: View {
   let links: Set<ProxyServer.Link>
+  var wireless = false
 
   var body: some View {
     let (title, symbol) = content
@@ -282,15 +283,24 @@ private struct MacLinkLabel: View {
       Text(title)
     }
     .font(.footnote.weight(.medium))
-    .foregroundStyle(links.isEmpty ? .secondary : .primary)
+    .foregroundStyle(links.isEmpty && !wireless ? .secondary : .primary)
     .padding(.horizontal, 12)
     .padding(.vertical, 6)
     .background(.fill.tertiary, in: .capsule)
     .animation(.easeInOut, value: links)
+    .animation(.easeInOut, value: wireless)
   }
 
   private var content: (title: LocalizedStringKey, symbol: String) {
-    switch (links.contains(.usb), links.contains(.hotspot)) {
+    if wireless {
+      return switch (links.contains(.usb), links.contains(.hotspot)) {
+      case (false, false): ("Mac connected wirelessly", "antenna.radiowaves.left.and.right")
+      case (true, false): ("Mac connected wirelessly and via USB", "laptopcomputer.and.iphone")
+      case (false, true): ("Mac connected wirelessly and via Hotspot", "laptopcomputer.and.iphone")
+      case (true, true): ("Mac connected wirelessly, via USB and Hotspot", "laptopcomputer.and.iphone")
+      }
+    }
+    return switch (links.contains(.usb), links.contains(.hotspot)) {
     case (true, true): ("Mac connected via USB and Hotspot", "laptopcomputer.and.iphone")
     case (true, false): ("Mac connected via USB", "cable.connector")
     case (false, true): ("Mac connected via Personal Hotspot", "personalhotspot")

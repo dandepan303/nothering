@@ -13,6 +13,20 @@ final class PeerLink {
   private var listener: NWListener?
   private var pipes: [ObjectIdentifier: PeerPipe] = [:]
   private var running = false
+  private var state = Snapshot()
+
+  /// What the app needs to tell the links apart. The proxy sees every peer connection on
+  /// loopback, where it can't tell one from a USB client's.
+  struct Snapshot {
+    /// Peer connections handed to the proxy since `start`.
+    var accepted = 0
+    var wirelessSeenAt: ContinuousClock.Instant?
+    var cableSeenAt: ContinuousClock.Instant?
+  }
+
+  func snapshot() -> Snapshot {
+    queue.sync { state }
+  }
 
   init(proxyPort: UInt16 = 11080, secret: String) {
     self.proxyPort = NWEndpoint.Port(rawValue: proxyPort)!
@@ -22,6 +36,7 @@ final class PeerLink {
   func start() {
     queue.async {
       self.running = true
+      self.state = Snapshot()
       self.listen()
     }
   }
@@ -72,6 +87,15 @@ final class PeerLink {
     }
     id = ObjectIdentifier(pipe)
     pipes[ObjectIdentifier(pipe)] = pipe
+    // Counted before the loopback connection opens, so this never trails the proxy's own count.
+    state.accepted += 1
+    pipe.onReady = { [weak self] in
+      switch PeerTransport.carrier(of: peer) {
+      case .wireless: self?.state.wirelessSeenAt = .now
+      case .cable: self?.state.cableSeenAt = .now
+      case nil: break
+      }
+    }
     pipe.start()
   }
 }
