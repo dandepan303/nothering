@@ -25,7 +25,7 @@ enum PeerTransport {
 
   /// TCP over peer-to-peer Wi-Fi, wrapped in TLS keyed by a shared secret. The radio is open to
   /// anyone nearby, so only a peer holding the secret gets a connection, and nobody else can read it.
-  static func parameters(secret: String, wirelessOnly: Bool = false) -> NWParameters {
+  static func parameters(secret: String, wirelessOnly: Bool = false, cableOnly: Bool = false) -> NWParameters {
     let tcp = NWProtocolTCP.Options()
     tcp.enableKeepalive = true
     tcp.keepaliveIdle = 5
@@ -43,9 +43,10 @@ enum PeerTransport {
     )
 
     let parameters = NWParameters(tls: tls, tcp: tcp)
-    parameters.includePeerToPeer = true
+    parameters.includePeerToPeer = !cableOnly
     // A plugged-in iPhone is also reachable over the cable's own network interface.
     if wirelessOnly { parameters.prohibitedInterfaceTypes = [.wiredEthernet] }
+    if cableOnly { parameters.prohibitedInterfaceTypes = [.wifi] }
     return parameters
   }
 }
