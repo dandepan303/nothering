@@ -292,6 +292,22 @@
         }
       }
     },
+    "Keep running without a Mac" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "Macなしでも実行を続ける"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "Mac 없이도 계속 실행"
+          }
+        }
+      }
+    },
     "Mac connected via Personal Hotspot" : {
       "localizations" : {
         "ja" : {
@@ -358,6 +374,22 @@
     },
     "Nothering" : {
       "shouldTranslate" : false
+    },
+    "Nothering turns the proxy off when your Mac disconnects, to save battery. Turn this on to leave it running, so your Mac can reconnect later without opening the app. It uses more battery." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "Macの接続が切れると、Notheringはバッテリーを節約するためにプロキシを停止します。オンにするとプロキシが動作し続け、アプリを開かなくてもMacがあとで再接続できます。バッテリーの消費が増えます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "needs_review",
+            "value" : "Mac 연결이 끊기면 Nothering은 배터리를 아끼기 위해 프록시를 끕니다. 이 옵션을 켜면 프록시가 계속 실행되어 앱을 열지 않아도 Mac이 나중에 다시 연결할 수 있습니다. 배터리를 더 사용합니다."
+          }
+        }
+      }
     },
     "Nothering was closed" : {
       "localizations" : {

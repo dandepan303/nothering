@@ -45,6 +45,8 @@ final class ProxyController {
 
   /// Whether the user left the proxy on, so a relaunch after iOS terminated the app starts it again.
   private static let wasRunningKey = "wasRunning"
+  /// Whether the proxy stays on after the last Mac leaves, so the Mac can come back without anyone opening the app.
+  static let keepsRunningWithoutMacKey = "keepsRunningWithoutMac"
   private static let usageKey = "usageLog"
   private static let sessionUsageKey = "sessionUsage"
   /// Saving every tick would rewrite defaults each second; a crash loses at most this many seconds of traffic.
@@ -219,8 +221,9 @@ final class ProxyController {
     }
     let hadLinks = !macLinks.isEmpty
     macLinks = Set(linkSeenAt.filter { now - $0.value < Self.linkTimeout }.keys)
-    // Keeping the silent audio running with no client drains the battery, so turn off once the last Mac leaves.
-    if hadLinks, macLinks.isEmpty {
+    // Keeping the silent audio running with no client drains the battery, so turn off once the last Mac leaves,
+    // unless the user chose to pay that for a Mac that reconnects on its own.
+    if hadLinks, macLinks.isEmpty, !UserDefaults.standard.bool(forKey: Self.keepsRunningWithoutMacKey) {
       stop()
     }
   }

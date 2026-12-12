@@ -8,6 +8,7 @@ struct ContentView: View {
   @Environment(\.openURL) private var openURL
   @AppStorage(TerminationAlert.enabledKey) private var notifiesOnTermination = false
   @AppStorage(FocusSound.storageKey) private var focusSound = FocusSound.off
+  @AppStorage(ProxyController.keepsRunningWithoutMacKey) private var keepsRunningWithoutMac = false
   @State private var showingFocusGuide = false
 
   private var notifiesOnTerminationBinding: Binding<Bool> {
@@ -48,6 +49,12 @@ struct ContentView: View {
           }
         } footer: {
           Text("Working from a cafe, a client's office or a job site? Ambient noise masks the chatter around you so you can focus. It plays while the proxy is on, including when Nothering is in the background or the iPhone is locked.")
+        }
+
+        Section {
+          Toggle("Keep running without a Mac", isOn: $keepsRunningWithoutMac)
+        } footer: {
+          Text("Nothering turns the proxy off when your Mac disconnects, to save battery. Turn this on to leave it running, so your Mac can reconnect later without opening the app. It uses more battery.")
         }
 
         Section("Throughput") {
