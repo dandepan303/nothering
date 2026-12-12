@@ -53,6 +53,8 @@ final class ProxyController {
   /// Whether the user left the proxy on, so a relaunch after iOS terminated the app starts it again.
   private static let wasRunningKey = "wasRunning"
   private static let stoppedByHandKey = "stoppedByHand"
+  /// Whether the proxy stays on after the last Mac leaves, so the Mac can come back without anyone opening the app.
+  static let keepsRunningWithoutMacKey = "keepsRunningWithoutMac"
   private static let usageKey = "usageLog"
   private static let sessionUsageKey = "sessionUsage"
   /// Saving every tick would rewrite defaults each second; a crash loses at most this many seconds of traffic.
@@ -242,9 +244,14 @@ final class ProxyController {
     if stats.totalHotspotConnections > previous.totalHotspotConnections {
       linkSeenAt[.hotspot] = now
     }
+    let hadMac = !macLinks.isEmpty || macIsWireless
     macLinks = Set(linkSeenAt.filter { now - $0.value < Self.linkTimeout }.keys)
     macIsWireless = peer.wirelessSeenAt.map { now - $0 < Self.linkTimeout } ?? false
-    // Upstream turns the proxy off here once the last Mac leaves, to save battery. This fork keeps
-    // it on, so a Mac that comes back later finds it without anyone opening the app.
+    // Keeping the silent audio running with no client drains the battery, so turn off once the last Mac leaves,
+    // unless the user chose to pay that for a Mac that reconnects on its own. A Mac on the wireless link
+    // counts as present, though it's in none of the proxy's own links.
+    if hadMac, macLinks.isEmpty, !macIsWireless, !UserDefaults.standard.bool(forKey: Self.keepsRunningWithoutMacKey) {
+      stop()
+    }
   }
 }
