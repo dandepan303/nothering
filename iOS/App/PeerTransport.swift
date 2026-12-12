@@ -10,10 +10,12 @@ enum PeerTransport {
 
   /// Where connection failures are reported, when someone is listening.
   static var onFailure: ((String) -> Void)?
+  /// Called with each connection of a pipe once both ends are up, for whoever wants to know the path taken.
+  static var onReady: ((NWConnection) -> Void)?
 
   /// TCP over peer-to-peer Wi-Fi, wrapped in TLS keyed by a shared secret. The radio is open to
   /// anyone nearby, so only a peer holding the secret gets a connection, and nobody else can read it.
-  static func parameters(secret: String) -> NWParameters {
+  static func parameters(secret: String, wirelessOnly: Bool = false) -> NWParameters {
     let tcp = NWProtocolTCP.Options()
     tcp.enableKeepalive = true
     tcp.keepaliveIdle = 5
@@ -32,6 +34,8 @@ enum PeerTransport {
 
     let parameters = NWParameters(tls: tls, tcp: tcp)
     parameters.includePeerToPeer = true
+    // A plugged-in iPhone is also reachable over the cable's own network interface.
+    if wirelessOnly { parameters.prohibitedInterfaceTypes = [.wiredEthernet] }
     return parameters
   }
 }
@@ -65,6 +69,8 @@ final class PeerPipe {
           ready += 1
           if ready == 2 {
             self.connectTimeout?.cancel()
+            PeerTransport.onReady?(self.a)
+            PeerTransport.onReady?(self.b)
             self.pump(from: self.a, to: self.b)
             self.pump(from: self.b, to: self.a)
           }
