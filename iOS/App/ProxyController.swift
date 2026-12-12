@@ -40,6 +40,8 @@ final class ProxyController {
   private var lastSampledAt = ContinuousClock.now
   private var linkSeenAt: [ProxyServer.Link: ContinuousClock.Instant] = [:]
   private let keeper = BackgroundKeeper()
+  /// The cable-free way in: peer-to-peer Wi-Fi, piped to the proxy's own port.
+  private let peerLink = PeerLink(secret: PeerSecret.value)
   private let terminationAlert = TerminationAlert()
   private var statsTimer: Timer?
 
@@ -134,6 +136,7 @@ final class ProxyController {
       return
     }
     self.server = server
+    peerLink.start()
     stats = ProxyServer.Stats()
     samples = []
     macLinks = []
@@ -160,6 +163,7 @@ final class ProxyController {
     saveUsage()
     statsTimer?.invalidate()
     statsTimer = nil
+    peerLink.stop()
     server?.send(.stopped)
     server?.stop()
     server = nil

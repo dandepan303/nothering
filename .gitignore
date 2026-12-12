@@ -10,3 +10,6 @@ fastlane/.env*
 !fastlane/.env.example
 fastlane/report.xml
 fastlane/README.md
+
+# Peer-to-peer link secret, generated per machine
+iOS/App/PeerSecret.swift

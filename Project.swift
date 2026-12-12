@@ -1,7 +1,8 @@
 import ProjectDescription
 
-let teamID = "N2C267LBVY"
-let bundleIDPrefix = "app.nothering"
+// A fork builds under its own team and bundle IDs: TUIST_TEAM_ID=… TUIST_BUNDLE_PREFIX=… tuist generate
+let teamID = Environment.teamId.getString(default: "N2C267LBVY")
+let bundleIDPrefix = Environment.bundlePrefix.getString(default: "app.nothering")
 
 // Each configuration gets its own bundle IDs so Debug, Development and Production builds install side by side.
 let configurations: [Configuration] = [
@@ -43,7 +44,9 @@ let hardenedRuntime: SettingsDictionary = ["ENABLE_HARDENED_RUNTIME": "YES"]
 let unsigned: SettingsDictionary = ["CODE_SIGNING_ALLOWED": "NO"]
 
 let localNetworkUsage: [String: Plist.Value] = [
-  "NSLocalNetworkUsageDescription": "Nothering accepts proxy connections from devices on your Personal Hotspot.",
+  "NSLocalNetworkUsageDescription": "Nothering accepts proxy connections from your Mac, over Personal Hotspot or peer-to-peer Wi-Fi.",
+  // The peer-to-peer link (PeerLink) advertises this service.
+  "NSBonjourServices": ["_nothering-p2p._tcp"],
 ]
 
 // Sparkle reads the newest release's appcast.xml, attached to every GitHub Release by fastlane.
@@ -86,7 +89,7 @@ let project = Project(
       bundleId: "$(BUNDLE_ID_PREFIX).ios",
       deploymentTargets: .iOS("18.0"),
       infoPlist: .extendingDefault(with: version.merging(localNetworkUsage) { $1 }.merging([
-        "CFBundleDisplayName": "Nothering",
+        "CFBundleDisplayName": .string(Environment.displayName.getString(default: "Nothering")),
         "UILaunchScreen": [:],
         "UIBackgroundModes": ["audio"],
         "ITSAppUsesNonExemptEncryption": false,
