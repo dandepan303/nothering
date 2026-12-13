@@ -12,8 +12,10 @@ A working prototype of a third way for the Mac to reach the iPhone's proxy: peer
 - `PeerLink.swift`: an `NWListener` advertising the service, piping each peer connection to the
   proxy's own port on loopback. `ProxyServer` is unchanged.
 - `ProxyController.swift`: starts and stops `PeerLink` with the proxy; counts peer connections apart
-  from usbmux ones, which both arrive on `lo0`; **keeps the proxy on when the last Mac leaves and
-  starts it with the app** (upstream stops it to save battery; this would need to be a setting).
+  from usbmux ones, which both arrive on `lo0`, and counts a Mac on the wireless link as present;
+  starts the proxy with the app unless it was stopped by hand. Whether the proxy stays on after the
+  last Mac leaves is the opt-in "Keep running without a Mac" setting, merged in from the
+  `keep-proxy-running` branch (off by default, as upstream behaves today).
 - `ContentView.swift`: a "Mac connected wirelessly" label.
 - `Project.swift`: `NSBonjourServices`, and team, bundle prefix and display name from the
   environment, so a fork builds under its own IDs.
