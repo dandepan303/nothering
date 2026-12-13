@@ -1,0 +1,17 @@
+#!/bin/bash
+# Removes the helper and everything it installed. The app runs this as root after asking for an
+# administrator password. Nothering Link.app itself and its settings are left alone.
+
+DEST="/usr/local/libexec/nothering-tun"
+LABEL="local.nothering-tun.helper"
+PLIST="/Library/LaunchDaemons/$LABEL.plist"
+
+[ "$(id -u)" -eq 0 ] || { echo "uninstall.sh has to run as root: use Remove Helper in Nothering Link."; exit 1; }
+
+launchctl bootout "system/$LABEL" 2>/dev/null
+pkill -f "^$DEST/nothering-p2p-link --secret-file" 2>/dev/null
+[ -x "$DEST/tun" ] && "$DEST/tun" off >/dev/null 2>&1
+rm -f "$PLIST" /var/run/nothering-link.json /var/run/nothering-tun.pid /var/run/nothering-tun-watchdog.pid
+rm -rf "$DEST"
+echo "[$(date '+%F %T')] removed helper" >> /var/log/nothering-tun.log
+echo "helper removed"

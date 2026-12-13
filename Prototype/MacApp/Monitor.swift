@@ -1,0 +1,687 @@
+import AppKit
+import CoreWLAN
+import Darwin
+import SwiftUI
+
+// Nothering Link: the menu bar app for the iPhone link, and the whole Mac side in one bundle.
+//
+// The helper that does the work (the link tool, sing-box, the switching scripts and the pairing
+// secret) sits in Resources/helper. Set Up copies it to /usr/local/libexec/nothering-tun as root
+// and starts it; that is the only step that needs a password. After that the app only reads what
+// the helper and the link write (their state and pid files), and its settings are small files in
+// /Users/Shared that the helper and the link follow.
+
+// MARK: - Settings
+
+enum Via: String, CaseIterable {
+  case auto, cable, wireless
+
+  var title: String {
+    switch self {
+    case .auto: "Auto"
+    case .cable: "Cable"
+    case .wireless: "Wireless"
+    }
+  }
+}
+
+enum Settings {
+  static let offFile = "/Users/Shared/nothering-tun.auto-off"
+  static let viaFile = "/Users/Shared/nothering-link.via"
+  static let noStandbyFile = "/Users/Shared/nothering-link.standby-off"
+  static let agentLabel = "local.nothering-link.monitor"
+  static var agentFile: String { NSHomeDirectory() + "/Library/LaunchAgents/\(agentLabel).plist" }
+
+  /// Opens at login unless that was turned off, and keeps the login item pointing at wherever the
+  /// app is now. Called once at launch.
+  static func settleLoginItem() {
+    let defaults = UserDefaults.standard
+    if !defaults.bool(forKey: "didFirstRun") {
+      defaults.set(true, forKey: "didFirstRun")
+      launchesAtLogin = true
+    } else if launchesAtLogin {
+      launchesAtLogin = true // rewrites the path
+    }
+  }
+
+  private static func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
+  private static func setFlag(_ path: String, _ on: Bool) {
+    if on {
+      FileManager.default.createFile(atPath: path, contents: nil)
+    } else {
+      try? FileManager.default.removeItem(atPath: path)
+    }
+  }
+
+  /// Whether the Mac may use the iPhone at all.
+  static var isOn: Bool {
+    get { !exists(offFile) }
+    set { setFlag(offFile, !newValue) }
+  }
+
+  static var via: Via {
+    get {
+      let word = (try? String(contentsOfFile: viaFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      return Via(rawValue: word) ?? .auto
+    }
+    set {
+      if newValue == .auto {
+        try? FileManager.default.removeItem(atPath: viaFile)
+      } else {
+        try? newValue.rawValue.write(toFile: viaFile, atomically: true, encoding: .utf8)
+      }
+    }
+  }
+
+  /// Whether the link keeps the iPhone in sight while the Mac is on Wi-Fi or Ethernet.
+  static var staysReady: Bool {
+    get { !exists(noStandbyFile) }
+    set { setFlag(noStandbyFile, !newValue) }
+  }
+
+  /// Opening at login is a launch agent, so it needs no approval and shows in Login Items.
+  static var launchesAtLogin: Bool {
+    get { exists(agentFile) }
+    set {
+      guard newValue else {
+        try? FileManager.default.removeItem(atPath: agentFile)
+        return
+      }
+      let plist: [String: Any] = [
+        "Label": agentLabel,
+        "ProgramArguments": [Bundle.main.executablePath ?? "/Applications/Nothering Link.app/Contents/MacOS/NotheringLink"],
+        "RunAtLoad": true,
+      ]
+      try? FileManager.default.createDirectory(atPath: (agentFile as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+      (plist as NSDictionary).write(toFile: agentFile, atomically: true)
+    }
+  }
+}
+
+// MARK: - Helper setup
+
+enum Helper {
+  static let installed = "/usr/local/libexec/nothering-tun"
+  static var bundled: String { (Bundle.main.resourcePath ?? "") + "/helper" }
+
+  enum Setup: Equatable {
+    case current
+    case missing
+    /// The app carries a different helper than the one installed.
+    case outdated
+  }
+
+  private static func version(in folder: String) -> String? {
+    (try? String(contentsOfFile: folder + "/VERSION", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  static var setup: Setup {
+    guard let have = version(in: installed) else { return .missing }
+    guard let want = version(in: bundled) else { return .current } // an app without a payload can't update anything
+    return have == want ? .current : .outdated
+  }
+
+  /// Runs one of the bundled scripts as root, asking for an administrator password, and waits for
+  /// it. Returns what the script printed, or nil if the password prompt was cancelled.
+  @discardableResult
+  static func runAsRoot(_ script: String, prompt: String) -> String? {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    process.arguments = [
+      "-e", "on run argv",
+      // Through bash, not executed directly: on a Mac the app was just carried to, the script is quarantined.
+      "-e", "do shell script \"/bin/bash \" & (quoted form of (item 1 of argv)) with prompt (item 2 of argv) with administrator privileges",
+      "-e", "end run",
+      bundled + "/" + script, prompt,
+    ]
+    let output = Pipe()
+    process.standardOutput = output
+    process.standardError = Pipe()
+    do { try process.run() } catch { return nil }
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else { return nil }
+    return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  static func install() -> String? {
+    runAsRoot("install.sh", prompt: "Nothering Link wants to set up its helper, which switches the Mac to the iPhone when there's no network.")
+  }
+
+  static func uninstall() -> String? {
+    runAsRoot("uninstall.sh", prompt: "Nothering Link wants to remove its helper.")
+  }
+}
+
+// MARK: - State
+
+struct LinkState {
+  var fresh = false
+  var inSight = false
+  var carrier = ""
+  var up: UInt64 = 0
+  var down: UInt64 = 0
+}
+
+enum Status: Equatable {
+  case off
+  case helperDown
+  case using(carrier: String)
+  /// On Wi-Fi or Ethernet, iPhone in range: it takes over if the network drops.
+  case ready
+  /// On Wi-Fi or Ethernet, iPhone not in range, or not being looked for.
+  case standingBy
+  /// No network, iPhone in range: the interface is coming up.
+  case connecting
+  /// No network, looking for the iPhone.
+  case searching
+  /// No network, and the iPhone hasn't turned up for a while.
+  case notFound
+
+  /// The dot always means the same thing: how the link to the iPhone is doing.
+  /// Green: reachable. Yellow: working on it. Red: needed and not there. None: not needed, or off.
+  var dot: NSColor? {
+    switch self {
+    case .using, .ready: .systemGreen
+    case .connecting, .searching: .systemYellow
+    case .notFound, .helperDown: .systemRed
+    case .off, .standingBy: nil
+    }
+  }
+
+  /// The icon is solid only while the Mac's traffic goes through the iPhone.
+  var isUsingPhone: Bool {
+    if case .using = self { return true }
+    return false
+  }
+}
+
+@MainActor
+final class Monitor: ObservableObject {
+  static let stateFile = "/var/run/nothering-link.json"
+  static let pidFile = "/var/run/nothering-tun.pid"
+  static let logFile = "/var/log/nothering-tun.log"
+
+  @Published var status = Status.standingBy
+  @Published var link = LinkState()
+  @Published var network: String?
+  @Published var wifiIsOn = true
+  @Published var rateUp: Double = 0
+  @Published var rateDown: Double = 0
+  @Published var setup = Helper.setup
+  @Published var isSettingUp = false
+
+  @Published var isOn = Settings.isOn { didSet { if isOn != Settings.isOn { Settings.isOn = isOn; refresh() } } }
+  @Published var via = Settings.via { didSet { if via != Settings.via { Settings.via = via } } }
+  @Published var staysReady = Settings.staysReady { didSet { if staysReady != Settings.staysReady { Settings.staysReady = staysReady; refresh() } } }
+  @Published var launchesAtLogin = Settings.launchesAtLogin { didSet { if launchesAtLogin != Settings.launchesAtLogin { Settings.launchesAtLogin = launchesAtLogin } } }
+
+  private var timer: Timer?
+  private var previous: (up: UInt64, down: UInt64, at: Date)?
+  private var searchingSince: Date?
+
+  init() {
+    refresh()
+    let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated { self?.refresh() }
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    self.timer = timer
+  }
+
+  /// Installs, updates or removes the helper. The password prompt and the script run off the main thread.
+  func runHelper(remove: Bool = false) {
+    guard !isSettingUp else { return }
+    isSettingUp = true
+    Task.detached {
+      _ = remove ? Helper.uninstall() : Helper.install()
+      await MainActor.run {
+        self.isSettingUp = false
+        self.refresh()
+      }
+    }
+  }
+
+  func refresh() {
+    let setup = Helper.setup
+    if self.setup != setup { self.setup = setup }
+    // Settings can also change from the command line.
+    if isOn != Settings.isOn { isOn = Settings.isOn }
+    if via != Settings.via { via = Settings.via }
+    if staysReady != Settings.staysReady { staysReady = Settings.staysReady }
+
+    let link = Self.readLink()
+    let tunnelOn = Self.tunnelRunning()
+    let network = Self.realNetwork()
+    let wifiIsOn = CWWiFiClient.shared().interface()?.powerOn() ?? false
+
+    var status: Status
+    if setup == .missing {
+      status = .helperDown
+    } else if !isOn {
+      status = .off
+    } else if tunnelOn {
+      status = .using(carrier: link.carrier)
+    } else if network != nil {
+      if !staysReady {
+        status = .standingBy
+      } else if !link.fresh {
+        status = .helperDown
+      } else {
+        status = link.inSight ? .ready : .standingBy
+      }
+    } else if !link.fresh {
+      status = .helperDown
+    } else if link.inSight {
+      status = .connecting
+    } else {
+      status = .searching
+    }
+    // Trying turns into "not found" once it has gone on longer than a cold find takes.
+    if status == .searching || status == .connecting {
+      let since = searchingSince ?? Date()
+      searchingSince = since
+      if Date().timeIntervalSince(since) > 60 { status = .notFound }
+    } else {
+      searchingSince = nil
+    }
+
+    let now = Date()
+    var rateUp = 0.0, rateDown = 0.0
+    if let previous, link.fresh, link.up >= previous.up, link.down >= previous.down {
+      let seconds = max(now.timeIntervalSince(previous.at), 0.2)
+      rateUp = Double(link.up - previous.up) / seconds
+      rateDown = Double(link.down - previous.down) / seconds
+    }
+    previous = link.fresh ? (link.up, link.down, now) : nil
+
+    // Published only when changed, so the menu bar icon isn't redrawn every second.
+    if self.status != status { self.status = status }
+    if self.network != network { self.network = network }
+    if self.wifiIsOn != wifiIsOn { self.wifiIsOn = wifiIsOn }
+    self.link = link
+    self.rateUp = rateUp
+    self.rateDown = rateDown
+  }
+
+  // MARK: Words
+
+  var subtitle: String {
+    switch status {
+    case .off: "Off"
+    case .helperDown: setup == .missing ? "Not set up yet" : "The helper isn't running"
+    case let .using(carrier):
+      "On via \(Self.name(of: carrier)) · ↑ \(bytes(Double(link.up))) ↓ \(bytes(Double(link.down)))"
+    case .ready: "Ready · iPhone in range"
+    case .standingBy: staysReady ? "Standing by · iPhone not in range" : "Standing by"
+    case .connecting: "Connecting to iPhone…"
+    case .searching: "Looking for iPhone…"
+    case .notFound: "iPhone not found"
+    }
+  }
+
+  var hint: String? {
+    switch status {
+    case .helperDown:
+      return setup == .missing ? "Set up the helper once to let this Mac use the iPhone." : "Set the helper up again to restart it."
+    case .searching, .notFound:
+      if via == .cable { return "Plug in the iPhone and open Nothering P2P on it." }
+      if !wifiIsOn { return "Turn Wi-Fi on to reach the iPhone without a cable, or plug it in." }
+      if status == .notFound { return "Open Nothering P2P on the iPhone, or plug it in." }
+      return nil
+    default:
+      return nil
+    }
+  }
+
+  var phoneText: String {
+    switch status {
+    case .off: "Not in use"
+    case let .using(carrier): "Connected, \(Self.name(of: carrier).lowercased())"
+    case .ready, .connecting: "In range"
+    case .standingBy: staysReady ? "Not in range" : "Not looking"
+    case .searching: "Looking…"
+    case .notFound: "Not found"
+    case .helperDown: "Unknown"
+    }
+  }
+
+  var networkText: String {
+    if status.isUsingPhone { return "iPhone's cellular" }
+    return network ?? "None"
+  }
+
+  static func name(of carrier: String) -> String {
+    switch carrier {
+    case "cable": "Cable"
+    case "wireless": "Wireless"
+    default: "iPhone"
+    }
+  }
+
+  // MARK: Reading the files
+
+  private static func readLink() -> LinkState {
+    guard let data = FileManager.default.contents(atPath: stateFile),
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let updated = json["updated"] as? Double
+    else { return LinkState() }
+    var state = LinkState()
+    // The link rewrites its state every second; it also restarts when a setting changes.
+    state.fresh = Date().timeIntervalSince1970 - updated < 8
+    state.inSight = state.fresh && (json["inSight"] as? Bool ?? false)
+    state.carrier = json["carrier"] as? String ?? ""
+    state.up = (json["up"] as? NSNumber)?.uint64Value ?? 0
+    state.down = (json["down"] as? NSNumber)?.uint64Value ?? 0
+    return state
+  }
+
+  private static func tunnelRunning() -> Bool {
+    guard let text = try? String(contentsOfFile: pidFile, encoding: .utf8),
+          let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    else { return false }
+    // It runs as root, so asking about it is refused rather than answered: that still means it's there.
+    return kill(pid, 0) == 0 || errno == EPERM
+  }
+
+  /// The Wi-Fi or Ethernet interface with a real address, by the helper's own test.
+  private static func realNetwork() -> String? {
+    let wifi = CWWiFiClient.shared().interface()?.interfaceName
+    var interfaces: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&interfaces) == 0, let first = interfaces else { return nil }
+    defer { freeifaddrs(interfaces) }
+    var found: String?
+    for entry in sequence(first: first, next: { $0.pointee.ifa_next }) {
+      guard let address = entry.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET) else { continue }
+      let name = String(cString: entry.pointee.ifa_name)
+      guard name.hasPrefix("en") else { continue }
+      let ip = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+      guard ip >> 16 != 0xA9FE else { continue } // 169.254.x.x is no network
+      if name == wifi { return "Wi-Fi" }
+      found = "Ethernet"
+    }
+    return found
+  }
+}
+
+func bytes(_ count: Double) -> String {
+  let formatter = ByteCountFormatter()
+  formatter.countStyle = .file
+  formatter.allowsNonnumericFormatting = false // "0 KB", not "Zero KB"
+  return formatter.string(fromByteCount: Int64(count))
+}
+
+// MARK: - Menu bar icon
+
+enum MenuBarIcon {
+  /// Nothering's own glyph, solid while the iPhone carries the Mac's traffic and dimmed otherwise,
+  /// with the status dot at its corner. A template image can't hold a colored dot, so the glyph is
+  /// tinted with the menu bar's text color at draw time, which follows light and dark menu bars.
+  static func image(for status: Status) -> NSImage {
+    let base = glyph(solid: status.isUsingPhone)
+    guard let dot = status.dot else {
+      base.isTemplate = true
+      return base
+    }
+    return composed(base, dot: dot)
+  }
+
+  static func glyph(solid: Bool) -> NSImage {
+    NSImage(named: solid ? "MenuBarIcon" : "MenuBarIconOff") ?? NSImage(systemSymbolName: "link", accessibilityDescription: nil)!
+  }
+
+  static func composed(_ base: NSImage, dot: NSColor?) -> NSImage {
+    let image = NSImage(size: base.size, flipped: false) { rect in
+      guard let context = NSGraphicsContext.current else { return false }
+      // A layer of its own, so tinting and the gap below touch the glyph and not what's behind it.
+      context.cgContext.beginTransparencyLayer(in: rect, auxiliaryInfo: nil)
+      base.draw(in: rect)
+      NSColor.labelColor.set()
+      rect.fill(using: .sourceAtop)
+      if let dot {
+        let size: CGFloat = 6.5
+        let spot = NSRect(x: rect.maxX - size, y: rect.minY, width: size, height: size)
+        // A gap around the dot, so it reads against the glyph.
+        context.compositingOperation = .clear
+        NSBezierPath(ovalIn: spot.insetBy(dx: -1.25, dy: -1.25)).fill()
+        context.compositingOperation = .sourceOver
+        dot.set()
+        NSBezierPath(ovalIn: spot).fill()
+      }
+      context.cgContext.endTransparencyLayer()
+      return true
+    }
+    image.isTemplate = false
+    return image
+  }
+}
+
+/// `NotheringLink --render-states FILE.png` draws every menu bar state on a dark and a light
+/// menu bar, to check the icons without having to get the Mac into each state.
+enum StateSheet {
+  static let states: [(Status, String)] = [
+    (.using(carrier: "wireless"), "Using the iPhone (wireless or cable)"),
+    (.ready, "On Wi-Fi, iPhone in range and ready"),
+    (.standingBy, "On Wi-Fi, iPhone not in range"),
+    (.connecting, "No network: looking for or connecting to the iPhone"),
+    (.notFound, "No network and no iPhone, or the helper isn't running"),
+    (.off, "Switched off"),
+  ]
+
+  static func write(to path: String) {
+    let row: CGFloat = 34, width: CGFloat = 470, height = row * CGFloat(states.count) + 16
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(width * 2), pixelsHigh: Int(height * 2), bitsPerSample: 8,
+                               samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    rep.size = NSSize(width: width, height: height)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    NSColor(white: 0.13, alpha: 1).setFill()
+    NSRect(x: 0, y: 0, width: width, height: height).fill()
+    for (index, (status, label)) in states.enumerated() {
+      let y = height - 8 - row * CGFloat(index + 1)
+      for (column, appearance) in [NSAppearance.Name.darkAqua, .aqua].enumerated() {
+        let tile = NSRect(x: 10 + CGFloat(column) * 44, y: y + 4, width: 38, height: 26)
+        (column == 0 ? NSColor(white: 0.22, alpha: 1) : NSColor(white: 0.93, alpha: 1)).setFill()
+        NSBezierPath(roundedRect: tile, xRadius: 6, yRadius: 6).fill()
+        NSAppearance(named: appearance)!.performAsCurrentDrawingAppearance {
+          let icon = MenuBarIcon.composed(MenuBarIcon.glyph(solid: status.isUsingPhone), dot: status.dot)
+          icon.draw(in: NSRect(x: tile.midX - 9, y: tile.midY - 9, width: 18, height: 18))
+        }
+      }
+      (label as NSString).draw(at: NSPoint(x: 108, y: y + 9), withAttributes: [
+        .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor(white: 0.92, alpha: 1),
+      ])
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+  }
+}
+
+// MARK: - Panel
+
+struct Dot: View {
+  let color: NSColor?
+
+  var body: some View {
+    Circle()
+      .fill(color.map { Color(nsColor: $0) } ?? Color.secondary.opacity(0.35))
+      .frame(width: 8, height: 8)
+  }
+}
+
+struct Panel: View {
+  @ObservedObject var monitor: Monitor
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      header
+      Divider()
+      details
+      Divider()
+      settings
+      Divider()
+      footer
+    }
+    .padding(14)
+    .frame(width: 300)
+  }
+
+  private var header: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Nothering Link").font(.headline)
+          HStack(spacing: 5) {
+            Dot(color: monitor.status.dot)
+            Text(monitor.subtitle)
+              .font(.subheadline)
+              .monospacedDigit()
+              .foregroundStyle(isError ? .red : .secondary)
+              .lineLimit(2)
+          }
+        }
+        Spacer()
+        Toggle("Nothering Link", isOn: $monitor.isOn)
+          .toggleStyle(.switch)
+          .labelsHidden()
+      }
+      if let hint = monitor.hint {
+        Text(hint)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      if monitor.isSettingUp {
+        HStack(spacing: 6) {
+          ProgressView().controlSize(.small)
+          Text("Waiting for your password…").font(.caption).foregroundStyle(.secondary)
+        }
+      } else if monitor.setup != .current || monitor.status == .helperDown {
+        Button(setupTitle) { monitor.runHelper() }
+          .controlSize(.small)
+      }
+      if monitor.setup == .outdated, !monitor.isSettingUp {
+        Text("This app carries a newer helper than the one installed.")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+    }
+  }
+
+  private var setupTitle: String {
+    switch monitor.setup {
+    case .missing: "Set Up…"
+    case .outdated: "Update Helper…"
+    case .current: "Set Up Again…"
+    }
+  }
+
+  private var isError: Bool {
+    monitor.status == .notFound || monitor.status == .helperDown
+  }
+
+  private var details: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      row("iPhone", monitor.phoneText)
+      row("Mac's internet", monitor.networkText)
+      if monitor.status.isUsingPhone {
+        row("Speed", "↓ \(bytes(monitor.rateDown))/s  ↑ \(bytes(monitor.rateUp))/s")
+      }
+    }
+  }
+
+  private func row(_ title: String, _ value: String) -> some View {
+    HStack {
+      Text(title)
+      Spacer()
+      Text(value)
+        .monospacedDigit()
+        .foregroundStyle(.secondary)
+    }
+  }
+
+  private var settings: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Text("Connect iPhone via")
+        Spacer()
+        Picker("Connect iPhone via", selection: $monitor.via) {
+          ForEach(Via.allCases, id: \.self) { Text($0.title) }
+        }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .fixedSize()
+      }
+      Toggle("Keep iPhone ready while on Wi-Fi", isOn: $monitor.staysReady)
+        .help("The Mac keeps the iPhone in sight, so it takes over within seconds when Wi-Fi drops. Without this, finding it can take up to 40 seconds.")
+      Toggle("Launch at login", isOn: $monitor.launchesAtLogin)
+    }
+    .toggleStyle(.checkbox)
+  }
+
+  private var footer: some View {
+    HStack {
+      Text("Built on Nothering")
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+      Spacer()
+      Menu {
+        Text("Nothering Link \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
+        Divider()
+        Button("Show Log") { NSWorkspace.shared.open(URL(fileURLWithPath: Monitor.logFile)) }
+        if monitor.setup != .missing {
+          Button("Remove Helper…") { monitor.runHelper(remove: true) }
+        }
+        Link("Nothering on GitHub", destination: URL(string: "https://github.com/devxoul/nothering")!)
+        Divider()
+        Button("Quit Nothering Link") { NSApplication.shared.terminate(nil) }
+          .keyboardShortcut("q")
+      } label: {
+        Image(systemName: "ellipsis")
+      }
+      .menuStyle(.borderlessButton)
+      .menuIndicator(.hidden)
+      .foregroundStyle(.secondary)
+      .fixedSize()
+    }
+  }
+}
+
+@main
+enum Main {
+  /// Besides running as the menu bar app:
+  ///   --install, --uninstall    set up or remove the helper (asks for a password), then exit
+  ///   --render-states FILE.png  draw every menu bar state, to check the icons
+  static func main() {
+    let arguments = CommandLine.arguments
+    if let index = arguments.firstIndex(of: "--render-states"), arguments.count > index + 1 {
+      StateSheet.write(to: arguments[index + 1])
+      return
+    }
+    if arguments.contains("--install") || arguments.contains("--uninstall") {
+      let result = arguments.contains("--install") ? Helper.install() : Helper.uninstall()
+      print(result ?? "cancelled, or it failed")
+      exit(result == nil ? 1 : 0)
+    }
+    // One icon in the menu bar, however it was started (at login, or opened by hand).
+    let me = ProcessInfo.processInfo.processIdentifier
+    let twins = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+    if twins.contains(where: { $0.processIdentifier != me }) { return }
+    Settings.settleLoginItem()
+    NotheringLinkApp.main()
+  }
+}
+
+struct NotheringLinkApp: App {
+  @StateObject private var monitor = Monitor()
+
+  var body: some Scene {
+    MenuBarExtra {
+      Panel(monitor: monitor)
+    } label: {
+      Image(nsImage: MenuBarIcon.image(for: monitor.status))
+        .accessibilityLabel("Nothering Link")
+    }
+    .menuBarExtraStyle(.window)
+  }
+}

@@ -1,0 +1,188 @@
+#!/bin/bash
+# Nothering TUN: sends the whole Mac through the iPhone. The link (nothering-p2p-link, on
+# 127.0.0.1:11081) finds the iPhone over peer-to-peer Wi-Fi, or over the cable when it's plugged
+# in, and carries TCP and UDP. Works with the Mac joined to no network (for wireless, Wi-Fi must
+# be on, just not joined).
+#
+# Nothering Link installs this, with the helper that runs it, in /usr/local/libexec/nothering-tun.
+#
+#   tun status     is it on, over which link, and where traffic comes out
+#   tun on|off     switch by hand (asks for your Mac password)
+#   tun auto off   stop using the iPhone (no password); same as the menu bar switch
+#   tun auto on    use it again when there's no network
+#
+# Process matches below are anchored to the start of the command line on purpose: an
+# unanchored pkill -f also hits any other command that merely mentions these files.
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+INSTALLED="/usr/local/libexec/nothering-tun"
+# The installed, root-owned copy is the one in charge: the copy inside the app only hands over to it.
+if [ "$DIR" != "$INSTALLED" ]; then
+  [ -x "$INSTALLED/tun" ] && exec "$INSTALLED/tun" "$@"
+  echo "The helper isn't installed yet: open Nothering Link and choose Set Up."; exit 1
+fi
+
+CMD="${1:-status}"
+PORT=11081
+TUNIP="172.19.0.1"
+SB="$DIR/sing-box"
+PIDF="/var/run/nothering-tun.pid"
+WPIDF="/var/run/nothering-tun-watchdog.pid"
+LOG="/var/log/nothering-tun.log"
+STATE="/var/run/nothering-link.json"
+SVC="State:/Network/Service/nothering-tun"
+PAUSE="/Users/Shared/nothering-tun.auto-off"
+SBPAT="^[^ ]*/sing-box run -c [^ ]*nothering-tun/config[^ ]*[.]json"
+
+port_up() { /usr/bin/nc -z 127.0.0.1 "$PORT" >/dev/null 2>&1; }
+
+# A SOCKS5 hello through the link: it only answers 05 00 once the iPhone's proxy has.
+# Uses no cellular data.
+answers() {
+  (
+    b=""
+    exec 3<>"/dev/tcp/127.0.0.1/$PORT" || exit 1
+    printf '\x05\x01\x00' >&3
+    IFS= read -r -t 3 -n 1 b <&3
+    [ "$b" = $'\x05' ]
+  ) 2>/dev/null
+}
+
+# What carries the link right now, as the link itself reports it: wireless or cable.
+link_name() {
+  local c; c="$(plutil -extract carrier raw -o - "$STATE" 2>/dev/null)"
+  echo "${c:-iPhone link}"
+}
+
+status() {
+  if pgrep -f "$SBPAT" >/dev/null; then echo "TUN: on ($(link_name))"; else echo "TUN: off"; fi
+  if pgrep -f "^/bin/bash $INSTALLED/helper.sh" >/dev/null; then
+    if [ -e "$PAUSE" ]; then echo "Helper: off (tun auto on turns it back on)"; else echo "Helper: switching automatically"; fi
+  else
+    echo "Helper: not running"
+  fi
+  if answers; then echo "iPhone: answering ($(link_name))"; else echo "iPhone: not answering"; fi
+  echo -n "Traffic comes out at: "
+  curl -s --max-time 8 https://ipinfo.io/org || echo "(no connection)"
+  echo
+}
+
+remove_keys() {
+  scutil >/dev/null 2>&1 <<SC
+open
+remove $SVC/DNS
+remove $SVC/IPv4
+close
+SC
+}
+
+down() {
+  if [ -f "$WPIDF" ]; then kill "$(cat "$WPIDF")" 2>/dev/null; rm -f "$WPIDF"; fi
+  remove_keys
+  if [ -f "$PIDF" ]; then kill "$(cat "$PIDF")" 2>/dev/null; rm -f "$PIDF"; fi
+  pkill -f "$SBPAT" 2>/dev/null
+  dscacheutil -flushcache 2>/dev/null
+  killall -HUP mDNSResponder 2>/dev/null
+  return 0
+}
+
+up() {
+  local user="$1" conf="$DIR/config.json"
+  # Clean up whatever is there. With nothing running, skip the DNS flush: it makes the link
+  # lose sight of the iPhone for a moment, right before the check below needs it.
+  if [ -f "$PIDF" ] || pgrep -f "$SBPAT" >/dev/null; then down; else remove_keys; fi
+
+  [ -x "$SB" ] || { echo "sing-box is missing from $DIR: set the helper up again from Nothering Link."; exit 1; }
+  [ -f "$conf" ] || { echo "missing $conf"; exit 1; }
+  echo "[$(date '+%F %T')] on (user $user)" >> "$LOG"
+  port_up || { echo "The link isn't running on the Mac (the helper starts it)."; exit 2; }
+
+  # The phone has to answer before the Mac's traffic is pointed at it.
+  local reached=""
+  for _ in 1 2 3; do
+    if curl -s -o /dev/null --max-time 10 --socks5-hostname "127.0.0.1:$PORT" https://www.apple.com; then reached=1; break; fi
+    sleep 2
+  done
+  if [ -z "$reached" ]; then
+    echo "The iPhone isn't answering. Open Nothering P2P on it, then try again."
+    exit 3
+  fi
+
+  "$SB" run -c "$conf" >>"$LOG" 2>&1 </dev/null &
+  echo $! > "$PIDF"
+  disown 2>/dev/null
+
+  local utun=""
+  for _ in 1 2 3 4 5 6; do
+    sleep 1
+    utun=$(ifconfig 2>/dev/null | awk -v ip="$TUNIP" '/^utun[0-9]+:/{i=$1} $0 ~ "inet " ip " "{print i}' | tr -d ':' | head -1)
+    [ -n "$utun" ] && break
+  done
+  if [ -z "$utun" ]; then
+    echo "The virtual interface didn't come up. See $LOG"
+    down
+    exit 4
+  fi
+
+  # Tell macOS there is a network (so apps try to connect while joined to none) and where DNS is.
+  scutil >/dev/null 2>&1 <<SC
+open
+d.init
+d.add ServerAddresses * $TUNIP
+d.add SupplementalMatchDomains * ""
+set $SVC/DNS
+d.init
+d.add Addresses * $TUNIP
+d.add SubnetMasks * 255.255.255.252
+d.add Router $TUNIP
+d.add InterfaceName $utun
+set $SVC/IPv4
+close
+SC
+  dscacheutil -flushcache 2>/dev/null
+  killall -HUP mDNSResponder 2>/dev/null
+
+  # Stop by itself if sing-box dies or the link's local port goes away, so the Mac never points at nothing.
+  bash -c '
+    trap "" HUP
+    while kill -0 "$(cat '"$PIDF"' 2>/dev/null)" 2>/dev/null && /usr/bin/nc -z 127.0.0.1 '"$PORT"' >/dev/null 2>&1; do sleep 3; done
+    rm -f '"$WPIDF"'
+    "'"$DIR"'/tun" off >/dev/null 2>&1
+  ' >/dev/null 2>&1 </dev/null &
+  echo $! > "$WPIDF"
+  disown 2>/dev/null
+
+  echo "[$(date '+%T')] on: ok ($utun, $(link_name))" >> "$LOG"
+  echo "on ($utun, $(link_name))"
+}
+
+elevate() {
+  /usr/bin/osascript - "$DIR/tun" "$CMD" "$USER" <<'EOF'
+on run argv
+  set c to quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) & " " & quoted form of (item 3 of argv)
+  do shell script c with prompt "Nothering TUN wants to turn " & (item 2 of argv) & " the virtual network interface." with administrator privileges
+end run
+EOF
+}
+
+case "$CMD" in
+  on)
+    if [ "$(id -u)" -ne 0 ]; then elevate; else up "${2:-${SUDO_USER:-$(stat -f %Su /dev/console)}}"; fi
+    ;;
+  off)
+    if [ "$(id -u)" -ne 0 ]; then elevate; else down; echo "[$(date '+%F %T')] off" >> "$LOG"; echo "off"; fi
+    ;;
+  auto)
+    case "${2:-}" in
+      off) touch "$PAUSE" && echo "Off: the Mac won't use the iPhone until you turn this back on." ;;
+      on)  rm -f "$PAUSE" && echo "On: the Mac uses the iPhone when it has no network." ;;
+      *)   echo "usage: $0 auto on|off"; exit 64 ;;
+    esac
+    ;;
+  status)
+    status
+    ;;
+  *)
+    echo "usage: $0 on|off|status|auto on|auto off"; exit 64
+    ;;
+esac

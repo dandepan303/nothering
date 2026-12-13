@@ -48,8 +48,28 @@ curl --socks5-hostname 127.0.0.1:11081 https://ipinfo.io/org
 `--wireless-only` keeps the link off the cable's own network interface, to test the radio while
 the iPhone is plugged in.
 
-To send the whole Mac through it, `sing-box-tun.json` is the sing-box configuration I use: a TUN
-inbound with a SOCKS outbound to the tool's port.
+## The whole Mac side as one app
+
+The link tool only gives a SOCKS5 port. To send the whole Mac through the iPhone, and to switch by
+itself, the rest of `Prototype/` wraps it:
+
+- `Helper/`: `helper.sh` runs as root from a LaunchDaemon. It keeps the link tool running, and when
+  the Mac has no Wi-Fi or Ethernet address and the iPhone answers, it brings up a sing-box TUN
+  (`config.json`: a TUN inbound with a SOCKS outbound to the tool's port) and publishes a network
+  service so macOS sees a network (see #67 for why that is needed). `tun` does the switching;
+  `install.sh` and `uninstall.sh` put the helper in `/usr/local/libexec/nothering-tun` and take it out.
+- `MacApp/Monitor.swift`: "Nothering Link", a menu bar app that shows which link carries the Mac's
+  traffic, holds the settings, and sets the helper up.
+- `build-app.sh` builds `Nothering Link.app` with all of the above inside it, sing-box and the
+  pairing secret included, so the one app is everything a Mac needs:
+
+```sh
+Prototype/build-app.sh secret            # needs Xcode; writes Prototype/build/Nothering Link.app
+```
+
+Open the app and choose Set Up (it asks for an administrator password once). The app is signed ad
+hoc, so on a Mac it was sent to, macOS blocks the first open until it is allowed under Privacy &
+Security. The secret inside it pairs with one iPhone: don't pass the app on.
 
 ## What is known
 
