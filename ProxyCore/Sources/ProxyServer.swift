@@ -68,6 +68,9 @@ public final class ProxyServer {
   let logger = Logger(subsystem: "app.nothering", category: "proxy")
   private var listener: SocketListener?
   private var sessions: [ObjectIdentifier: (session: Session, link: Link?)] = [:]
+  /// Connections handed to `serve` that aren't up yet.
+  private var arriving: [ObjectIdentifier: NWConnection] = [:]
+  private static let arrivalTimeout: TimeInterval = 10
   private var stats = Stats()
 
   public init(configuration: Configuration = Configuration()) {
@@ -93,6 +96,10 @@ public final class ProxyServer {
     queue.sync {
       listener?.cancel()
       listener = nil
+      for connection in arriving.values {
+        connection.cancel()
+      }
+      arriving.removeAll()
       for entry in sessions.values {
         entry.session.close()
       }
@@ -122,8 +129,41 @@ public final class ProxyServer {
     }
     logger.info("accepted client on interface \(interface, privacy: .public)")
     enableKeepalive(fd)
-    let session = Session(client: SocketStream(fd: fd, queue: queue), server: self)
-    let link = Link(interface: interface)
+    register(Session(client: SocketStream(fd: fd, queue: queue), server: self), link: Link(interface: interface))
+  }
+
+  /// Serves a connection that something else accepted (the peer-to-peer listener), as it serves a
+  /// client of its own. The connection must not be started yet: it runs on this server's queue.
+  /// `link` is asked once the connection is up, since what carries it isn't known before then;
+  /// `nil` keeps it out of the per-link counts.
+  public func serve(_ connection: NWConnection, link: @escaping (NWConnection) -> Link?) {
+    queue.async { [self] in
+      guard listener != nil else { return connection.cancel() }
+      let id = ObjectIdentifier(connection)
+      arriving[id] = connection
+      connection.stateUpdateHandler = { [weak self] state in
+        guard let self, let connection = arriving[id] else { return }
+        switch state {
+        case .ready:
+          arriving[id] = nil
+          connection.stateUpdateHandler = nil
+          register(Session(client: connection, server: self), link: link(connection))
+        case .failed, .cancelled:
+          arriving[id] = nil
+          connection.cancel()
+        default:
+          break
+        }
+      }
+      connection.start(queue: queue)
+      // A peer that went out of range mid-handshake never reaches a state of its own.
+      queue.asyncAfter(deadline: .now() + Self.arrivalTimeout) { [weak self] in
+        self?.arriving.removeValue(forKey: id)?.cancel()
+      }
+    }
+  }
+
+  private func register(_ session: Session, link: Link?) {
     sessions[ObjectIdentifier(session)] = (session, link)
     stats.activeConnections += 1
     stats.totalConnections += 1

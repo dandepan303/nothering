@@ -41,11 +41,8 @@ final class ProxyController {
   private var sampleIndex = 0
   private var lastSampledAt = ContinuousClock.now
   private var linkSeenAt: [ProxyServer.Link: ContinuousClock.Instant] = [:]
-  /// The most USB connections seen that didn't come through the peer link.
-  private var directUSBPeak = 0
-  private var peerCableSeenAt: ContinuousClock.Instant?
   private let keeper = BackgroundKeeper()
-  /// The cable-free way in: peer-to-peer Wi-Fi, piped to the proxy's own port.
+  /// The cable-free way in: peer-to-peer Wi-Fi, handed to the proxy.
   private let peerLink = PeerLink(secret: PeerSecret.value)
   private let terminationAlert = TerminationAlert()
   private var statsTimer: Timer?
@@ -146,14 +143,13 @@ final class ProxyController {
       return
     }
     self.server = server
-    peerLink.start()
+    PeerTransport.raiseFileLimit()
+    peerLink.start(serving: server)
     stats = ProxyServer.Stats()
     samples = []
     macLinks = []
     macIsWireless = false
     linkSeenAt = [:]
-    directUSBPeak = 0
-    peerCableSeenAt = nil
     UserDefaults.standard.set(false, forKey: Self.stoppedByHandKey)
     sessionUsage = 0
     saveUsage()
@@ -229,16 +225,9 @@ final class ProxyController {
   /// Counts only connections opened since the last refresh, not open ones: a Mac that vanished without
   /// a FIN leaves its event stream open forever, while a live Mac opens a probe every 10 seconds.
   private func refreshMacLinks(previous: ProxyServer.Stats, now: ContinuousClock.Instant) {
-    // The peer link's connections reach the proxy on loopback, where it counts them as USB.
-    // What's left over came through usbmux; a peer connection carried by the cable is USB too.
-    let peer = peerLink.snapshot()
-    let directUSB = stats.totalUSBConnections - peer.accepted
-    if directUSB > directUSBPeak {
-      directUSBPeak = directUSB
-      linkSeenAt[.usb] = now
-    }
-    if peer.cableSeenAt != peerCableSeenAt {
-      peerCableSeenAt = peer.cableSeenAt
+    // A peer connection carried by the cable counts as USB here; one carried by the radio is in
+    // none of the proxy's own links, so the peer link says when it last had one.
+    if stats.totalUSBConnections > previous.totalUSBConnections {
       linkSeenAt[.usb] = now
     }
     if stats.totalHotspotConnections > previous.totalHotspotConnections {
@@ -246,7 +235,7 @@ final class ProxyController {
     }
     let hadMac = !macLinks.isEmpty || macIsWireless
     macLinks = Set(linkSeenAt.filter { now - $0.value < Self.linkTimeout }.keys)
-    macIsWireless = peer.wirelessSeenAt.map { now - $0 < Self.linkTimeout } ?? false
+    macIsWireless = peerLink.lastWirelessConnection().map { now - $0 < Self.linkTimeout } ?? false
     // Keeping the silent audio running with no client drains the battery, so turn off once the last Mac leaves,
     // unless the user chose to pay that for a Mac that reconnects on its own. A Mac on the wireless link
     // counts as present, though it's in none of the proxy's own links.

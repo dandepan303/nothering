@@ -1,42 +1,37 @@
 import Foundation
 import Network
 import os
+import ProxyCore
 
 /// Lets a Mac reach the proxy with no cable and no shared network. It advertises a Bonjour
-/// service on peer-to-peer Wi-Fi and pipes each peer connection to the proxy's own port on
-/// loopback, so the proxy serves it exactly as it serves a USB client.
+/// service on peer-to-peer Wi-Fi and hands each peer connection to the proxy, which serves it
+/// exactly as it serves a USB client.
 final class PeerLink {
-  private let proxyPort: NWEndpoint.Port
   private let secret: String
+  private let serviceType: String
   private let queue = DispatchQueue(label: "app.nothering.peerlink")
   private let logger = Logger(subsystem: "app.nothering", category: "peerlink")
   private var listener: NWListener?
-  private var pipes: [ObjectIdentifier: PeerPipe] = [:]
+  private weak var server: ProxyServer?
   private var running = false
-  private var state = Snapshot()
+  private var wirelessSeenAt: ContinuousClock.Instant?
 
-  /// What the app needs to tell the links apart. The proxy sees every peer connection on
-  /// loopback, where it can't tell one from a USB client's.
-  struct Snapshot {
-    /// Peer connections handed to the proxy since `start`.
-    var accepted = 0
-    var wirelessSeenAt: ContinuousClock.Instant?
-    var cableSeenAt: ContinuousClock.Instant?
-  }
-
-  func snapshot() -> Snapshot {
-    queue.sync { state }
-  }
-
-  init(proxyPort: UInt16 = 11080, secret: String) {
-    self.proxyPort = NWEndpoint.Port(rawValue: proxyPort)!
+  init(secret: String, serviceType: String = PeerTransport.serviceType) {
     self.secret = secret
+    self.serviceType = serviceType
   }
 
-  func start() {
+  /// When a connection last came in over the radio since `start`. One that came over the cable of
+  /// a plugged-in iPhone is served as a USB client, so the proxy's own counts show it.
+  func lastWirelessConnection() -> ContinuousClock.Instant? {
+    queue.sync { wirelessSeenAt }
+  }
+
+  func start(serving server: ProxyServer) {
     queue.async {
       self.running = true
-      self.state = Snapshot()
+      self.server = server
+      self.wirelessSeenAt = nil
       self.listen()
     }
   }
@@ -46,16 +41,15 @@ final class PeerLink {
       self.running = false
       self.listener?.cancel()
       self.listener = nil
-      for pipe in Array(self.pipes.values) { pipe.close() }
-      self.pipes.removeAll()
+      self.server = nil
     }
   }
 
   private func listen() {
     guard running else { return }
     do {
-      let listener = try NWListener(using: PeerTransport.parameters(secret: secret))
-      listener.service = NWListener.Service(type: PeerTransport.serviceType)
+      let listener = try NWListener(using: PeerTransport.listenerParameters(secret: secret))
+      listener.service = NWListener.Service(type: serviceType)
       listener.newConnectionHandler = { [weak self] peer in self?.accept(peer) }
       listener.stateUpdateHandler = { [weak self] state in
         guard let self else { return }
@@ -80,22 +74,16 @@ final class PeerLink {
   }
 
   private func accept(_ peer: NWConnection) {
-    let local = NWConnection(host: "127.0.0.1", port: proxyPort, using: .tcp)
-    var id: ObjectIdentifier?
-    let pipe = PeerPipe(peer, local, queue: queue) { [weak self] in
-      if let id { self?.pipes[id] = nil }
-    }
-    id = ObjectIdentifier(pipe)
-    pipes[ObjectIdentifier(pipe)] = pipe
-    // Counted before the loopback connection opens, so this never trails the proxy's own count.
-    state.accepted += 1
-    pipe.onReady = { [weak self] in
+    guard let server else { return peer.cancel() }
+    server.serve(peer) { [weak self] peer in
+      // Runs on the proxy's queue, once the connection is up and what carries it is known.
       switch PeerTransport.carrier(of: peer) {
-      case .wireless: self?.state.wirelessSeenAt = .now
-      case .cable: self?.state.cableSeenAt = .now
-      case nil: break
+      case .cable:
+        return .usb
+      case .wireless, nil:
+        self?.queue.async { self?.wirelessSeenAt = .now }
+        return nil
       }
     }
-    pipe.start()
   }
 }

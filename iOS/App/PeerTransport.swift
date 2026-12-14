@@ -3,8 +3,8 @@ import Foundation
 import Network
 
 /// What the iPhone and the Mac share to talk over peer-to-peer Wi-Fi (AWDL, the radio AirDrop
-/// uses): the Bonjour service, the connection parameters, and the byte pipe. The Mac link tool
-/// compiles this same file.
+/// uses): the Bonjour service and the connection parameters. The Mac link tool compiles this
+/// same file.
 enum PeerTransport {
   static let serviceType = "_nothering-p2p._tcp"
 
@@ -27,8 +27,12 @@ enum PeerTransport {
   /// anyone nearby, so only a peer holding the secret gets a connection, and nobody else can read it.
   static func parameters(secret: String, wirelessOnly: Bool = false, cableOnly: Bool = false) -> NWParameters {
     let tcp = NWProtocolTCP.Options()
+    // A peer that walked out of range sends no FIN. Probing after 5 idle seconds, every 5 seconds,
+    // three times, drops it in about 20 seconds; the system's own interval and count take 10 minutes.
     tcp.enableKeepalive = true
     tcp.keepaliveIdle = 5
+    tcp.keepaliveInterval = 5
+    tcp.keepaliveCount = 3
     tcp.noDelay = true
 
     let tls = NWProtocolTLS.Options()
@@ -49,103 +53,24 @@ enum PeerTransport {
     if cableOnly { parameters.prohibitedInterfaceTypes = [.wifi] }
     return parameters
   }
-}
 
-/// Copies bytes both ways between two connections until either side ends. Every callback runs on
-/// `queue`, so the state needs no lock. A send finishes before the next read starts, so a slow
-/// side slows the other instead of filling memory.
-final class PeerPipe {
-  private let a: NWConnection
-  private let b: NWConnection
-  private let queue: DispatchQueue
-  private var onClose: (() -> Void)?
-  private var closed = false
-  private var finishedDirections = 0
-  private var connectTimeout: DispatchWorkItem?
-  /// Called once both ends are connected.
-  var onReady: (() -> Void)?
-  /// Called with each chunk copied: whether it went from the first connection to the second, and its size.
-  var onBytes: ((Bool, Int) -> Void)?
-
-  init(_ a: NWConnection, _ b: NWConnection, queue: DispatchQueue, onClose: @escaping () -> Void) {
-    self.a = a
-    self.b = b
-    self.queue = queue
-    self.onClose = onClose
+  /// The iPhone's listening end. The proxy itself only takes clients from loopback and the hotspot;
+  /// this at least stays off the cellular interface, where no Mac of ours can be.
+  static func listenerParameters(secret: String) -> NWParameters {
+    let parameters = parameters(secret: secret)
+    parameters.prohibitedInterfaceTypes = [.cellular]
+    return parameters
   }
 
-  func start() {
-    var ready = 0
-    for connection in [a, b] {
-      connection.stateUpdateHandler = { [weak self] state in
-        guard let self else { return }
-        switch state {
-        case .ready:
-          ready += 1
-          if ready == 2 {
-            self.connectTimeout?.cancel()
-            self.onReady?()
-            self.pump(from: self.a, to: self.b)
-            self.pump(from: self.b, to: self.a)
-          }
-        case .failed(let error):
-          PeerTransport.onFailure?("\(connection.endpoint) failed: \(error)")
-          self.close()
-        case .waiting(let error):
-          PeerTransport.onFailure?("\(connection.endpoint) waiting: \(error)")
-        case .cancelled:
-          self.close()
-        default:
-          break
-        }
-      }
-      connection.start(queue: queue)
+  /// Every proxied connection holds two sockets, and a process starts out allowed 256 open files,
+  /// which a browser's burst of connections runs through. Raises the limit as far as it goes.
+  static func raiseFileLimit() {
+    var limit = rlimit()
+    guard getrlimit(RLIMIT_NOFILE, &limit) == 0 else { return }
+    for wanted in [rlim_t(OPEN_MAX), 4096, 1024] where wanted > limit.rlim_cur && wanted <= limit.rlim_max {
+      var raised = limit
+      raised.rlim_cur = wanted
+      if setrlimit(RLIMIT_NOFILE, &raised) == 0 { return }
     }
-    // A peer that went out of range leaves the connection waiting forever.
-    let timeout = DispatchWorkItem { [weak self] in self?.close() }
-    connectTimeout = timeout
-    queue.asyncAfter(deadline: .now() + 10, execute: timeout)
-  }
-
-  func close() {
-    guard !closed else { return }
-    closed = true
-    connectTimeout?.cancel()
-    a.cancel()
-    b.cancel()
-    onClose?()
-    onClose = nil
-  }
-
-  private func pump(from source: NWConnection, to sink: NWConnection) {
-    source.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-      guard let self, !self.closed else { return }
-      if let data, !data.isEmpty {
-        self.onBytes?(source === self.a, data.count)
-        sink.send(content: data, completion: .contentProcessed { [weak self] sendError in
-          guard let self, !self.closed else { return }
-          if sendError != nil || error != nil {
-            self.close()
-          } else if isComplete {
-            self.finish(sink)
-          } else {
-            self.pump(from: source, to: sink)
-          }
-        })
-      } else if error != nil {
-        self.close()
-      } else if isComplete {
-        self.finish(sink)
-      } else {
-        self.pump(from: source, to: sink)
-      }
-    }
-  }
-
-  /// One direction reached its end: pass that on, and close once both have.
-  private func finish(_ sink: NWConnection) {
-    sink.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
-    finishedDirections += 1
-    if finishedDirections == 2 { close() }
   }
 }
