@@ -10,7 +10,8 @@ import Network
 //
 //   nothering-p2p-link --secret-file PATH [--port 11081] [--state-file PATH] [--wireless-only]
 //
-//   --state-file     write what the link is doing, as JSON, about once a second (for the menu bar monitor)
+//   --state-file     write what the link is doing, as JSON, about once a second (for the menu bar
+//                    monitor, and for the helper, which goes by when the iPhone was last heard from)
 //   --wireless-only  keep off the cable's interface, to test the radio while plugged in
 
 func fail(_ message: String) -> Never {
@@ -54,6 +55,9 @@ guard let secretFile, let raw = try? String(contentsOfFile: secretFile, encoding
 }
 let secret = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 guard !secret.isEmpty else { fail("the secret file is empty") }
+PeerTransport.raiseFileLimit()
+// The tests look for a service of their own, so they never meet a real iPhone (nor the real link them).
+let serviceType = ProcessInfo.processInfo.environment["NOTHERING_P2P_SERVICE"] ?? PeerTransport.serviceType
 
 // Which way to reach the iPhone, as the menu bar app's setting says: a one-word file, absent for auto.
 let viaFile = "/Users/Shared/nothering-link.via"
@@ -78,6 +82,10 @@ var pipes: [ObjectIdentifier: ClientSession] = [:]
 /// What carried the most recent connection, and when: the link has no carrier until it's used.
 var carrier: PeerTransport.Carrier?
 var carrierSeen = Date.distantPast
+/// When the iPhone was last heard from: it answered a greeting, or sent something.
+var lastAnswered = Date.distantPast
+/// When a client last connected: the event stream is only kept while the link is in use.
+var lastClient = Date.distantPast
 var bytesUp: UInt64 = 0
 var bytesDown: UInt64 = 0
 var connections: UInt64 = 0
@@ -85,7 +93,7 @@ var connections: UInt64 = 0
 // Look for the iPhone's service, on peer-to-peer Wi-Fi as well as any network or cable both are on.
 let browseParameters = NWParameters()
 browseParameters.includePeerToPeer = via != "cable" // cable only: leave the peer-to-peer radio alone
-let browser = NWBrowser(for: .bonjour(type: PeerTransport.serviceType, domain: nil), using: browseParameters)
+let browser = NWBrowser(for: .bonjour(type: serviceType, domain: nil), using: browseParameters)
 browser.browseResultsChangedHandler = { results, _ in
   let found = results.map(\.endpoint)
   if found.isEmpty != phones.isEmpty {
@@ -117,14 +125,30 @@ do {
 } catch {
   fail("can't listen on 127.0.0.1:\(port): \(error)")
 }
+/// A connection to the iPhone as it was last seen, which stays usable for a short while after it
+/// goes out of sight. Nil once it has been out of sight for longer.
+func connectToPhone() -> NWConnection? {
+  guard let phone = phones.first ?? (Date().timeIntervalSince(lastSeen) < grace ? lastPhone : nil) else { return nil }
+  return NWConnection(to: phone, using: PeerTransport.parameters(secret: secret, wirelessOnly: via == "wireless", cableOnly: via == "cable"))
+}
+
+// The iPhone's proxy says on its event stream when it is stopped or its app is closed.
+var phoneStopped = false
+let watch = PhoneWatch(queue: queue, connect: connectToPhone, onEvent: { event in
+  log(event == .stopped ? "the proxy was stopped on the iPhone" : "Nothering was closed on the iPhone")
+  // What it sent before no longer says it is there.
+  phoneStopped = true
+  lastAnswered = .distantPast
+})
+
 listener.newConnectionHandler = { client in
-  guard let phone = phones.first ?? (Date().timeIntervalSince(lastSeen) < grace ? lastPhone : nil) else {
+  guard phones.first != nil || Date().timeIntervalSince(lastSeen) < grace else {
     client.cancel()
     return
   }
-  let peer = NWConnection(to: phone, using: PeerTransport.parameters(secret: secret, wirelessOnly: via == "wireless", cableOnly: via == "cable"))
+  lastClient = Date()
   var id: ObjectIdentifier?
-  let pipe = ClientSession(client: client, peer: peer, queue: queue) {
+  let pipe = ClientSession(client: client, makePeer: connectToPhone, queue: queue) {
     if let id { pipes[id] = nil }
   }
   id = ObjectIdentifier(pipe)
@@ -132,6 +156,8 @@ listener.newConnectionHandler = { client in
   pipe.onReady = { peer in
     connections += 1
     carrierSeen = Date()
+    lastAnswered = Date()
+    phoneStopped = false
     let now = PeerTransport.carrier(of: peer)
     if now != carrier, let now {
       log("link carried by \(now.rawValue)")
@@ -139,7 +165,12 @@ listener.newConnectionHandler = { client in
     carrier = now ?? carrier
   }
   pipe.onBytes = { towardsPhone, count in
-    if towardsPhone { bytesUp += UInt64(count) } else { bytesDown += UInt64(count) }
+    if towardsPhone {
+      bytesUp += UInt64(count)
+    } else {
+      bytesDown += UInt64(count)
+      if !phoneStopped { lastAnswered = Date() }
+    }
   }
   pipe.start()
 }
@@ -167,7 +198,15 @@ viaTimer.setEventHandler {
 }
 viaTimer.resume()
 
-// Say what the link is doing, for the menu bar monitor and `tun status`.
+// Keep the event stream while clients are coming, and for half a minute after the last one.
+let watchTimer = DispatchSource.makeTimerSource(queue: queue)
+watchTimer.schedule(deadline: .now() + 1, repeating: 1)
+watchTimer.setEventHandler {
+  watch.want(Date().timeIntervalSince(lastClient) < 30)
+}
+watchTimer.resume()
+
+// Say what the link is doing, for the menu bar monitor, the helper and `tun status`.
 var stateTimer: DispatchSourceTimer? // kept here: a timer nothing holds on to stops
 if let stateFile {
   let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -181,7 +220,12 @@ if let stateFile {
       "updated": Date().timeIntervalSince1970,
       "inSight": inSight,
       "carrier": current,
+      // When the iPhone was last heard from (0: not yet, or it said it stopped). The helper goes
+      // by this before it opens a connection of its own to ask.
+      "answered": max(lastAnswered.timeIntervalSince1970, 0),
+      "watching": watch.isOpen,
       "active": pipes.count,
+      "pending": pipes.values.filter(\.isPending).count,
       "connections": connections,
       "up": bytesUp,
       "down": bytesDown,
