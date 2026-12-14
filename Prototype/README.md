@@ -128,7 +128,11 @@ Security. The secret inside it pairs with one iPhone: don't pass the app on.
 Tested on an iPhone 17 Pro and macOS 27.2.1.
 
 - Works with the iPhone unplugged and locked, for TCP and UDP.
-- The Mac's Wi-Fi has to be on but not joined to a network.
+- The Mac's Wi-Fi has to be on. It doesn't have to be off its own network: with the Mac joined to
+  Wi-Fi and the iPhone's Wi-Fi not joined, the radio carried 36 to 55 Mbps and bursts of 150
+  connections, while the Mac's own Wi-Fi went from 68 to 61 Mbps and its ping to the router from
+  15 to 17 ms during a download. That is what "Use iPhone even on Wi-Fi" relies on.
+- With the iPhone plugged in, the link takes the cable unless "Connect iPhone via" says Wireless.
 - Finding the iPhone from cold took up to about 40 seconds. Browsing all the time avoids that;
   with a Wi-Fi network joined it cost about 7 ms of average ping to the router.
 - While the iPhone is plugged in, Bonjour reaches it over the cable's network interface, not
