@@ -110,7 +110,7 @@ itself, the rest of `Prototype/` wraps it:
 - `MacApp/Monitor.swift`: "Nothering Link", a menu bar app that shows which link carries the Mac's
   traffic, holds the settings, and sets the helper up. Two of the settings: "Use iPhone even on
   Wi-Fi" (for a network that is slow or has no internet; the Mac is back on it the moment the
-  iPhone stops answering), and "Web over TCP only", on by default, which refuses QUIC so browsers
+  iPhone stops answering), and "Web over TCP only", off by default, which refuses QUIC so browsers
   fall back to TCP connections (`Helper/no-quic.json`, added to sing-box's configuration).
 - `build-app.sh` builds `Nothering Link.app` with all of the above inside it, sing-box and the
   pairing secret included, so the one app is everything a Mac needs:
@@ -146,6 +146,12 @@ Tested on an iPhone 17 Pro and macOS 27.2.1.
   same queue, missed three times, and it turned the interface off, which cut every working
   connection and made every app reconnect at once. That loop is what the change to the helper's
   check above removes; the queue itself is still there.
+- QUIC works through the iPhone (HTTP/3 seen end to end). Refusing it is not measured to be
+  faster, and a browser that remembered a site as HTTP/3 waited 9 seconds on its first visit
+  before falling back, so the setting is off by default.
+- With both ends on this branch, 150 connections at once complete in about 1.4 seconds and none
+  stays open afterwards; a 4 MB download ran at 30 to 60 Mbps with the iPhone reached over a
+  Wi-Fi network both were on.
 - More than 128 connections to the link's local port in the same instant are refused by the
   system (the listen queue is full) before the link sees them. The clients retry.
 

@@ -32,10 +32,12 @@ LOG="/var/log/nothering-tun.log"
 STATE="/var/run/nothering-link.json"
 SVC="State:/Network/Service/nothering-tun"
 PAUSE="/Users/Shared/nothering-tun.auto-off"
-# Web traffic over QUIC (HTTP/3) is refused unless this file exists, so browsers fall back to TCP:
-# UDP reaches the iPhone inside a TCP stream, where QUIC's own recovery works against TCP's, while
-# a TCP connection is opened afresh by the iPhone itself. The setting is in Nothering Link.
-QUIC="/Users/Shared/nothering-tun.quic-on"
+# With this file, web traffic over QUIC (HTTP/3) is refused, so browsers fall back to TCP: UDP
+# reaches the iPhone inside a TCP stream, where QUIC's own recovery works against TCP's, while a
+# TCP connection is opened afresh by the iPhone itself. Off unless chosen in Nothering Link: it
+# isn't measured to be faster, and a browser that remembers a site as HTTP/3 was seen to wait 9
+# seconds on its first visit before falling back.
+QUIC="/Users/Shared/nothering-tun.no-quic"
 QUICF="/var/run/nothering-tun.quic"
 SBPAT="^[^ ]*/sing-box run -c [^ ]*nothering-tun/config[^ ]*[.]json"
 
@@ -120,11 +122,11 @@ up() {
 
   # What the helper compares the setting with, to start over when it changes.
   if [ -e "$QUIC" ]; then
-    echo allowed > "$QUICF"
-    "$SB" run -c "$conf" >>"$LOG" 2>&1 </dev/null &
-  else
     echo refused > "$QUICF"
     "$SB" run -c "$conf" -c "$DIR/no-quic.json" >>"$LOG" 2>&1 </dev/null &
+  else
+    echo allowed > "$QUICF"
+    "$SB" run -c "$conf" >>"$LOG" 2>&1 </dev/null &
   fi
   echo $! > "$PIDF"
   disown 2>/dev/null

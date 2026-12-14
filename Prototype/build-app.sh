@@ -17,7 +17,7 @@ ROOT="$(dirname "$HERE")"
 SECRET="${1:?usage: build-app.sh <secret-file> [output-folder]}"
 OUT="${2:-$HERE/build}"
 SING_BOX_VERSION="1.14.9"
-VERSION_NAME="1.4"
+VERSION_NAME="1.5"
 
 [ -s "$SECRET" ] || { echo "no secret at $SECRET"; exit 1; }
 [ "$(uname -m)" = "arm64" ] || { echo "this builds for Apple silicon only"; exit 1; }

@@ -11,7 +11,7 @@ trap 'kill $(cat "$T/pid" 2>/dev/null) 2>/dev/null || true; rm -rf "$T"' EXIT
 cat > "$T/tun" <<'TUN'
 #!/bin/bash
 case "$1" in
-  on)  sleep 600 & echo $! > "$PIDF"; if [ -e "$QUIC" ]; then echo allowed > "$QUICF"; else echo refused > "$QUICF"; fi ;;
+  on)  sleep 600 & echo $! > "$PIDF"; if [ -e "$QUIC" ]; then echo refused > "$QUICF"; else echo allowed > "$QUICF"; fi ;;
   off) kill "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; rm -f "$PIDF" "$QUICF" ;;
 esac
 TUN
@@ -32,7 +32,7 @@ sleep() {
     9)  log "-- the iPhone is gone: nothing heard for a minute"; heard 60; return ;;
     12) log "-- Wi-Fi joins, and the iPhone is back"; touch "$T/network" "$T/answers" ;;
     13) log "-- use the iPhone even on Wi-Fi is switched on"; touch "$PREFER" ;;
-    17) log "-- QUIC is allowed"; touch "$QUIC" ;;
+    17) log "-- QUIC is refused"; touch "$QUIC" ;;
     21) log "-- use the iPhone even on Wi-Fi is switched off"; rm -f "$PREFER" ;;
     23) exit 0 ;;
   esac
@@ -57,8 +57,8 @@ expected=(
   "-- Wi-Fi joins"
   "-- use the iPhone even on Wi-Fi is switched on"
   "the iPhone answers: turning on in place of Wi-Fi or Ethernet"
-  "-- QUIC is allowed"
-  "QUIC is now allowed: starting over"
+  "-- QUIC is refused"
+  "QUIC is now refused: starting over"
   "the iPhone answers: turning on in place of Wi-Fi or Ethernet"
   "-- use the iPhone even on Wi-Fi is switched off"
   "Wi-Fi or Ethernet joined: turning off"

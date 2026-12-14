@@ -30,7 +30,7 @@ enum Settings {
   static let viaFile = "/Users/Shared/nothering-link.via"
   static let noStandbyFile = "/Users/Shared/nothering-link.standby-off"
   static let preferFile = "/Users/Shared/nothering-tun.prefer-phone"
-  static let quicFile = "/Users/Shared/nothering-tun.quic-on"
+  static let quicFile = "/Users/Shared/nothering-tun.no-quic"
   static let agentLabel = "local.nothering-link.monitor"
   static var agentFile: String { NSHomeDirectory() + "/Library/LaunchAgents/\(agentLabel).plist" }
 
@@ -89,8 +89,8 @@ enum Settings {
 
   /// Whether QUIC is refused, so the web goes over TCP, which the iPhone carries better.
   static var refusesQUIC: Bool {
-    get { !exists(quicFile) }
-    set { setFlag(quicFile, !newValue) }
+    get { exists(quicFile) }
+    set { setFlag(quicFile, newValue) }
   }
 
   /// Opening at login is a launch agent, so it needs no approval and shows in Login Items.
@@ -644,7 +644,7 @@ struct Panel: View {
       Toggle("Use iPhone even on Wi-Fi", isOn: $monitor.prefersPhone)
         .help("For a Wi-Fi network that's slow or has no internet: the Mac goes through the iPhone whenever it answers, and back to the network when it doesn't.")
       Toggle("Web over TCP only (refuse QUIC)", isOn: $monitor.refusesQUIC)
-        .help("Browsers fall back from HTTP/3 to TCP connections, which the iPhone opens itself. UDP reaches the iPhone inside a TCP stream, where QUIC does worse. Changing this restarts the connection through the iPhone.")
+        .help("Browsers fall back from HTTP/3 to TCP connections, which the iPhone opens itself. A site the browser remembers as HTTP/3 can take some seconds the first time. Changing this restarts the connection through the iPhone.")
       Toggle("Launch at login", isOn: $monitor.launchesAtLogin)
     }
     .toggleStyle(.checkbox)

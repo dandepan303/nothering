@@ -16,7 +16,7 @@ LOG="/var/log/nothering-tun.log"
 STATE="/var/run/nothering-link.json"
 NOSTANDBY="/Users/Shared/nothering-link.standby-off"
 PREFER="/Users/Shared/nothering-tun.prefer-phone"
-QUIC="/Users/Shared/nothering-tun.quic-on"
+QUIC="/Users/Shared/nothering-tun.no-quic"
 QUICF="/var/run/nothering-tun.quic"
 
 log() { echo "[$(date '+%F %T')] helper: $*" >> "$LOG"; }
@@ -123,7 +123,7 @@ while :; do
     link_start
     ready=0
     # The QUIC setting is read when the interface comes up: a change means starting it over.
-    if [ -e "$QUIC" ]; then quic=allowed; else quic=refused; fi
+    if [ -e "$QUIC" ]; then quic=refused; else quic=allowed; fi
     if [ "$(cat "$QUICF" 2>/dev/null)" != "$quic" ]; then
       log "QUIC is now $quic: starting over"
       "$TUN" off >/dev/null 2>&1
