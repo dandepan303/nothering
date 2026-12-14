@@ -39,9 +39,29 @@ phone_answers() {
     b=""
     exec 3<>"/dev/tcp/127.0.0.1/$PORT" || exit 1
     printf '\x05\x01\x00' >&3
-    IFS= read -r -t 3 -n 1 b <&3
+    IFS= read -r -t 5 -n 1 b <&3
     [ "$b" = $'\x05' ]
   ) 2>/dev/null
+}
+
+# How many seconds ago the link last heard from the iPhone (it answered a connection, or sent
+# something on one), as the link reports it. 9999 when it hasn't, or said its proxy was stopped.
+heard_ago() {
+  local at
+  at=$(plutil -extract answered raw -o - "$STATE" 2>/dev/null) || { echo 9999; return; }
+  at=${at%%.*}
+  case "$at" in "" | 0 | *[!0-9]*) echo 9999 ;; *) echo $(($(date +%s) - at)) ;; esac
+}
+
+# Past 2 MB the log's last part moves to .old and it starts over. Emptied in place, not replaced:
+# sing-box and the link keep it open, appending.
+trim_log() {
+  local size
+  size=$(stat -f %z "$LOG" 2>/dev/null || echo 0)
+  [ "$size" -gt 2097152 ] || return 0
+  tail -c 524288 "$LOG" > "$LOG.old" 2>/dev/null
+  : > "$LOG"
+  log "log started over (its last part is in $LOG.old)"
 }
 
 # The link's Mac end. By default it runs all the time, so the iPhone is already in sight when the
@@ -68,8 +88,12 @@ link_stop() {
 log "started"
 link_stop
 ready=0     # polls in a row that the iPhone answered while the interface is off
-missed=0    # polls in a row that it didn't while the interface is on
+missed=0    # times in a row that it didn't while the interface is on
+asked=0     # when it was last asked, in seconds since the helper started
+polls=0
 while :; do
+  polls=$((polls + 1))
+  [ $((polls % 100)) -eq 0 ] && trim_log
   # Turned off (the menu bar switch, or tun auto off): don't use the iPhone, and stop looking for it.
   if [ -e "$PAUSE" ]; then
     if tun_running; then
@@ -93,8 +117,23 @@ while :; do
   elif tun_running; then
     link_start
     ready=0
-    if phone_answers; then missed=0; else missed=$((missed + 1)); fi
-    if [ "$missed" -ge 3 ]; then
+    # While traffic flows, the iPhone is plainly there: the link says when it last heard from it.
+    # It is only asked (a connection of the helper's own) when that was a while ago, and every
+    # 9 seconds regardless, since the iPhone's app takes a Mac that opens no new connection for
+    # 15 seconds to have left. An unanswered ask counts against it only once nothing has come
+    # from it for 12 seconds: a busy link answers a new connection late, and turning the
+    # interface off for that cut every connection that was working.
+    if [ "$(heard_ago)" -le 6 ] && [ $((SECONDS - asked)) -lt 9 ]; then
+      missed=0
+    else
+      asked=$SECONDS
+      if phone_answers; then
+        missed=0
+      elif [ "$(heard_ago)" -gt 12 ]; then
+        missed=$((missed + 1))
+      fi
+    fi
+    if [ "$missed" -ge 2 ]; then
       log "iPhone stopped answering: turning off"
       "$TUN" off >/dev/null 2>&1
       missed=0

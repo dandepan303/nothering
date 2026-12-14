@@ -34,7 +34,11 @@ SVC="State:/Network/Service/nothering-tun"
 PAUSE="/Users/Shared/nothering-tun.auto-off"
 SBPAT="^[^ ]*/sing-box run -c [^ ]*nothering-tun/config[^ ]*[.]json"
 
-port_up() { /usr/bin/nc -z 127.0.0.1 "$PORT" >/dev/null 2>&1; }
+LINKPAT="^$DIR/nothering-p2p-link --secret-file"
+
+# Whether the link is running. Asked of the process list, not of its port: every connection to
+# the port, even one that says nothing, makes the link open one to the iPhone.
+link_up() { pgrep -f "$LINKPAT" >/dev/null; }
 
 # A SOCKS5 hello through the link: it only answers 05 00 once the iPhone's proxy has.
 # Uses no cellular data.
@@ -43,7 +47,7 @@ answers() {
     b=""
     exec 3<>"/dev/tcp/127.0.0.1/$PORT" || exit 1
     printf '\x05\x01\x00' >&3
-    IFS= read -r -t 3 -n 1 b <&3
+    IFS= read -r -t 5 -n 1 b <&3
     [ "$b" = $'\x05' ]
   ) 2>/dev/null
 }
@@ -95,7 +99,7 @@ up() {
   [ -x "$SB" ] || { echo "sing-box is missing from $DIR: set the helper up again from Nothering Link."; exit 1; }
   [ -f "$conf" ] || { echo "missing $conf"; exit 1; }
   echo "[$(date '+%F %T')] on (user $user)" >> "$LOG"
-  port_up || { echo "The link isn't running on the Mac (the helper starts it)."; exit 2; }
+  link_up || { echo "The link isn't running on the Mac (the helper starts it)."; exit 2; }
 
   # The phone has to answer before the Mac's traffic is pointed at it.
   local reached=""
@@ -142,10 +146,10 @@ SC
   dscacheutil -flushcache 2>/dev/null
   killall -HUP mDNSResponder 2>/dev/null
 
-  # Stop by itself if sing-box dies or the link's local port goes away, so the Mac never points at nothing.
+  # Stop by itself if sing-box dies or the link goes away, so the Mac never points at nothing.
   bash -c '
     trap "" HUP
-    while kill -0 "$(cat '"$PIDF"' 2>/dev/null)" 2>/dev/null && /usr/bin/nc -z 127.0.0.1 '"$PORT"' >/dev/null 2>&1; do sleep 3; done
+    while kill -0 "$(cat '"$PIDF"' 2>/dev/null)" 2>/dev/null && pgrep -f "'"$LINKPAT"'" >/dev/null; do sleep 3; done
     rm -f '"$WPIDF"'
     "'"$DIR"'/tun" off >/dev/null 2>&1
   ' >/dev/null 2>&1 </dev/null &
