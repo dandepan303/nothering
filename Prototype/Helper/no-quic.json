@@ -1,0 +1,10 @@
+{
+  "route": {
+    "rules": [
+      {
+        "protocol": "quic",
+        "action": "reject"
+      }
+    ]
+  }
+}

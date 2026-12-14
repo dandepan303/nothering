@@ -32,6 +32,11 @@ LOG="/var/log/nothering-tun.log"
 STATE="/var/run/nothering-link.json"
 SVC="State:/Network/Service/nothering-tun"
 PAUSE="/Users/Shared/nothering-tun.auto-off"
+# Web traffic over QUIC (HTTP/3) is refused unless this file exists, so browsers fall back to TCP:
+# UDP reaches the iPhone inside a TCP stream, where QUIC's own recovery works against TCP's, while
+# a TCP connection is opened afresh by the iPhone itself. The setting is in Nothering Link.
+QUIC="/Users/Shared/nothering-tun.quic-on"
+QUICF="/var/run/nothering-tun.quic"
 SBPAT="^[^ ]*/sing-box run -c [^ ]*nothering-tun/config[^ ]*[.]json"
 
 LINKPAT="^$DIR/nothering-p2p-link --secret-file"
@@ -59,7 +64,7 @@ link_name() {
 }
 
 status() {
-  if pgrep -f "$SBPAT" >/dev/null; then echo "TUN: on ($(link_name))"; else echo "TUN: off"; fi
+  if pgrep -f "$SBPAT" >/dev/null; then echo "TUN: on ($(link_name), QUIC $(cat "$QUICF" 2>/dev/null || echo "?"))"; else echo "TUN: off"; fi
   if pgrep -f "^/bin/bash $INSTALLED/helper.sh" >/dev/null; then
     if [ -e "$PAUSE" ]; then echo "Helper: off (tun auto on turns it back on)"; else echo "Helper: switching automatically"; fi
   else
@@ -84,6 +89,7 @@ down() {
   if [ -f "$WPIDF" ]; then kill "$(cat "$WPIDF")" 2>/dev/null; rm -f "$WPIDF"; fi
   remove_keys
   if [ -f "$PIDF" ]; then kill "$(cat "$PIDF")" 2>/dev/null; rm -f "$PIDF"; fi
+  rm -f "$QUICF"
   pkill -f "$SBPAT" 2>/dev/null
   dscacheutil -flushcache 2>/dev/null
   killall -HUP mDNSResponder 2>/dev/null
@@ -112,7 +118,14 @@ up() {
     exit 3
   fi
 
-  "$SB" run -c "$conf" >>"$LOG" 2>&1 </dev/null &
+  # What the helper compares the setting with, to start over when it changes.
+  if [ -e "$QUIC" ]; then
+    echo allowed > "$QUICF"
+    "$SB" run -c "$conf" >>"$LOG" 2>&1 </dev/null &
+  else
+    echo refused > "$QUICF"
+    "$SB" run -c "$conf" -c "$DIR/no-quic.json" >>"$LOG" 2>&1 </dev/null &
+  fi
   echo $! > "$PIDF"
   disown 2>/dev/null
 

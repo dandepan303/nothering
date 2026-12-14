@@ -29,6 +29,8 @@ enum Settings {
   static let offFile = "/Users/Shared/nothering-tun.auto-off"
   static let viaFile = "/Users/Shared/nothering-link.via"
   static let noStandbyFile = "/Users/Shared/nothering-link.standby-off"
+  static let preferFile = "/Users/Shared/nothering-tun.prefer-phone"
+  static let quicFile = "/Users/Shared/nothering-tun.quic-on"
   static let agentLabel = "local.nothering-link.monitor"
   static var agentFile: String { NSHomeDirectory() + "/Library/LaunchAgents/\(agentLabel).plist" }
 
@@ -77,6 +79,18 @@ enum Settings {
   static var staysReady: Bool {
     get { !exists(noStandbyFile) }
     set { setFlag(noStandbyFile, !newValue) }
+  }
+
+  /// Whether the iPhone is used even while the Mac has Wi-Fi or Ethernet of its own.
+  static var prefersPhone: Bool {
+    get { exists(preferFile) }
+    set { setFlag(preferFile, newValue) }
+  }
+
+  /// Whether QUIC is refused, so the web goes over TCP, which the iPhone carries better.
+  static var refusesQUIC: Bool {
+    get { !exists(quicFile) }
+    set { setFlag(quicFile, !newValue) }
   }
 
   /// Opening at login is a launch agent, so it needs no approval and shows in Login Items.
@@ -214,6 +228,8 @@ final class Monitor: ObservableObject {
   @Published var isOn = Settings.isOn { didSet { if isOn != Settings.isOn { Settings.isOn = isOn; refresh() } } }
   @Published var via = Settings.via { didSet { if via != Settings.via { Settings.via = via } } }
   @Published var staysReady = Settings.staysReady { didSet { if staysReady != Settings.staysReady { Settings.staysReady = staysReady; refresh() } } }
+  @Published var prefersPhone = Settings.prefersPhone { didSet { if prefersPhone != Settings.prefersPhone { Settings.prefersPhone = prefersPhone; refresh() } } }
+  @Published var refusesQUIC = Settings.refusesQUIC { didSet { if refusesQUIC != Settings.refusesQUIC { Settings.refusesQUIC = refusesQUIC } } }
   @Published var launchesAtLogin = Settings.launchesAtLogin { didSet { if launchesAtLogin != Settings.launchesAtLogin { Settings.launchesAtLogin = launchesAtLogin } } }
 
   private var timer: Timer?
@@ -249,6 +265,8 @@ final class Monitor: ObservableObject {
     if isOn != Settings.isOn { isOn = Settings.isOn }
     if via != Settings.via { via = Settings.via }
     if staysReady != Settings.staysReady { staysReady = Settings.staysReady }
+    if prefersPhone != Settings.prefersPhone { prefersPhone = Settings.prefersPhone }
+    if refusesQUIC != Settings.refusesQUIC { refusesQUIC = Settings.refusesQUIC }
 
     let link = Self.readLink()
     let tunnelOn = Self.tunnelRunning()
@@ -262,6 +280,13 @@ final class Monitor: ObservableObject {
       status = .off
     } else if tunnelOn {
       status = .using(carrier: link.carrier)
+    } else if network != nil, prefersPhone {
+      // The iPhone is wanted in place of the network: the helper turns it on once it answers.
+      if !link.fresh {
+        status = .helperDown
+      } else {
+        status = link.inSight ? .connecting : .standingBy
+      }
     } else if network != nil {
       if !staysReady {
         status = .standingBy
@@ -277,8 +302,9 @@ final class Monitor: ObservableObject {
     } else {
       status = .searching
     }
-    // Trying turns into "not found" once it has gone on longer than a cold find takes.
-    if status == .searching || status == .connecting {
+    // Trying turns into "not found" once it has gone on longer than a cold find takes
+    // (not while the Mac has a network to fall back on: nothing is missing then).
+    if network == nil, status == .searching || status == .connecting {
       let since = searchingSince ?? Date()
       searchingSince = since
       if Date().timeIntervalSince(since) > 60 { status = .notFound }
@@ -313,7 +339,7 @@ final class Monitor: ObservableObject {
     case let .using(carrier):
       "On via \(Self.name(of: carrier)) · ↑ \(bytes(Double(link.up))) ↓ \(bytes(Double(link.down)))"
     case .ready: "Ready · iPhone in range"
-    case .standingBy: staysReady ? "Standing by · iPhone not in range" : "Standing by"
+    case .standingBy: staysReady || prefersPhone ? "Standing by · iPhone not in range" : "Standing by"
     case .connecting: "Connecting to iPhone…"
     case .searching: "Looking for iPhone…"
     case .notFound: "iPhone not found"
@@ -614,6 +640,11 @@ struct Panel: View {
       }
       Toggle("Keep iPhone ready while on Wi-Fi", isOn: $monitor.staysReady)
         .help("The Mac keeps the iPhone in sight, so it takes over within seconds when Wi-Fi drops. Without this, finding it can take up to 40 seconds.")
+        .disabled(monitor.prefersPhone)
+      Toggle("Use iPhone even on Wi-Fi", isOn: $monitor.prefersPhone)
+        .help("For a Wi-Fi network that's slow or has no internet: the Mac goes through the iPhone whenever it answers, and back to the network when it doesn't.")
+      Toggle("Web over TCP only (refuse QUIC)", isOn: $monitor.refusesQUIC)
+        .help("Browsers fall back from HTTP/3 to TCP connections, which the iPhone opens itself. UDP reaches the iPhone inside a TCP stream, where QUIC does worse. Changing this restarts the connection through the iPhone.")
       Toggle("Launch at login", isOn: $monitor.launchesAtLogin)
     }
     .toggleStyle(.checkbox)

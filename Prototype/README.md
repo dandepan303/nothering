@@ -15,6 +15,7 @@ A working prototype of a third way for the Mac to reach the iPhone's proxy: peer
 - `ProxyServer.serve(_:link:)` (`ProxyCore`): serves a connection accepted elsewhere as it serves
   a client of its own. Before this, each peer connection was piped to the proxy's port on
   loopback, which cost the iPhone two more sockets and a copy of every byte per connection.
+- `WholeStream` (`ProxyCore`): such a connection ends whole. See "The end of a stream" below.
 - `ProxyController.swift`: starts and stops `PeerLink` with the proxy. A peer connection carried
   by the cable of a plugged-in iPhone counts as USB, and one carried by the radio counts the Mac
   as present; starts the proxy with the app unless it was stopped by hand. Whether the proxy
@@ -34,7 +35,7 @@ to USB and hotspot.
 - `main.swift`: finding the iPhone, the local port, and the state file.
 - `Session.swift`: one client and its connection to the iPhone. TCP `CONNECT` is passed straight
   on; `UDP ASSOCIATE` is translated to the proxy's framed-UDP command (`0x83`), with a limit on
-  how much may wait to be sent.
+  how much may wait to be sent. It also decides what the end of a stream means (below).
 - `DatagramTranslation.swift`: that translation, on its own so it can be checked.
 - `PhoneWatch.swift`: the proxy's event stream (`0x84`), kept open while the link is in use, so
   the Mac knows at once when the proxy is stopped on the iPhone.
@@ -66,6 +67,21 @@ the iPhone is plugged in.
 Without a developer account that stays signed in to Xcode, `Prototype/build-ios.sh secret` builds
 the iPhone app as an unsigned `.ipa` for a tool that signs and installs it (Sideloadly, AltStore).
 
+## The end of a stream
+
+The connection between the Mac and the iPhone is TLS, and Network.framework doesn't end a TLS
+connection one way only: an end sent on it (`isComplete` with the final message) never arrives.
+USB and the hotspot are plain TCP, where it does. Passed on as on those, neither side of the
+wireless link ever learned that the other had finished, so every connection that ended normally
+stayed open on the Mac and on the iPhone until one of them was restarted: over a hundred within
+minutes of ordinary use, each one making every new connection slower to set up.
+
+So an end closes the whole connection instead. When the far server ends, the iPhone sends what
+is left and closes; the Mac tells the client and closes its side. When the client ends, the Mac
+can't say so: it lets through what the iPhone is still sending, and closes once the iPhone has
+been quiet for 2 seconds. A client that finishes sending and only then expects an answer doesn't
+get one. Saying "end" inside the stream would fix that, and is the first step to multiplexing.
+
 ## Checking it without an iPhone
 
 ```sh
@@ -74,8 +90,9 @@ Prototype/Tests/run.sh
 
 builds the link tool and a stand-in for the iPhone app (the same proxy and peer link, run on the
 Mac under a service type of its own, so it never meets a real iPhone or an installed link), and
-sends TCP, UDP and bursts of connections through them, restarts the stand-in's listener, and
-switches its proxy off.
+sends TCP, UDP and bursts of connections through them, ends streams from either side, restarts
+the stand-in's listener, and switches its proxy off. It also runs `Tests/helper_test.sh`, which
+plays a script of networks coming and going at `helper.sh` and checks what it decides.
 
 ## The whole Mac side as one app
 
@@ -91,7 +108,10 @@ itself, the rest of `Prototype/` wraps it:
   for 12 seconds and it doesn't answer when asked. `tun` does the switching;
   `install.sh` and `uninstall.sh` put the helper in `/usr/local/libexec/nothering-tun` and take it out.
 - `MacApp/Monitor.swift`: "Nothering Link", a menu bar app that shows which link carries the Mac's
-  traffic, holds the settings, and sets the helper up.
+  traffic, holds the settings, and sets the helper up. Two of the settings: "Use iPhone even on
+  Wi-Fi" (for a network that is slow or has no internet; the Mac is back on it the moment the
+  iPhone stops answering), and "Web over TCP only", on by default, which refuses QUIC so browsers
+  fall back to TCP connections (`Helper/no-quic.json`, added to sing-box's configuration).
 - `build-app.sh` builds `Nothering Link.app` with all of the above inside it, sing-box and the
   pairing secret included, so the one app is everything a Mac needs:
 

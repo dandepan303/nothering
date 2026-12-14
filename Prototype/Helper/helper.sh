@@ -2,6 +2,8 @@
 # Runs as root from a LaunchDaemon. Keeps the Nothering TUN on only while the Mac has no
 # network of its own (no Wi-Fi or Ethernet address) and the iPhone's proxy answers through the
 # link, which finds the iPhone over peer-to-peer Wi-Fi, or over the cable when it's plugged in.
+# With "use the iPhone even on Wi-Fi" set, a network of its own doesn't count: the iPhone is used
+# whenever it answers, and the Mac is back on that network the moment it doesn't.
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 TUN="$DIR/tun"
@@ -13,6 +15,9 @@ PAUSE="/Users/Shared/nothering-tun.auto-off"
 LOG="/var/log/nothering-tun.log"
 STATE="/var/run/nothering-link.json"
 NOSTANDBY="/Users/Shared/nothering-link.standby-off"
+PREFER="/Users/Shared/nothering-tun.prefer-phone"
+QUIC="/Users/Shared/nothering-tun.quic-on"
+QUICF="/var/run/nothering-tun.quic"
 
 log() { echo "[$(date '+%F %T')] helper: $*" >> "$LOG"; }
 
@@ -106,7 +111,7 @@ while :; do
     continue
   fi
 
-  if real_network; then
+  if real_network && [ ! -e "$PREFER" ]; then
     ready=0; missed=0
     # Staying ready on Wi-Fi is a setting: without it the link rests until the network drops.
     if [ -e "$NOSTANDBY" ]; then link_stop; else link_start; fi
@@ -117,6 +122,15 @@ while :; do
   elif tun_running; then
     link_start
     ready=0
+    # The QUIC setting is read when the interface comes up: a change means starting it over.
+    if [ -e "$QUIC" ]; then quic=allowed; else quic=refused; fi
+    if [ "$(cat "$QUICF" 2>/dev/null)" != "$quic" ]; then
+      log "QUIC is now $quic: starting over"
+      "$TUN" off >/dev/null 2>&1
+      missed=0
+      sleep 3
+      continue
+    fi
     # While traffic flows, the iPhone is plainly there: the link says when it last heard from it.
     # It is only asked (a connection of the helper's own) when that was a while ago, and every
     # 9 seconds regardless, since the iPhone's app takes a Mac that opens no new connection for
@@ -143,7 +157,11 @@ while :; do
     missed=0
     if phone_answers; then ready=$((ready + 1)); else ready=0; fi
     if [ "$ready" -ge 2 ]; then
-      log "no network and the iPhone answers: turning on"
+      if real_network; then
+        log "the iPhone answers: turning on in place of Wi-Fi or Ethernet"
+      else
+        log "no network and the iPhone answers: turning on"
+      fi
       "$TUN" on "$(stat -f %Su /dev/console)" >> "$LOG" 2>&1 || sleep 10
       ready=0
     fi

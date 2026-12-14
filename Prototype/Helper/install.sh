@@ -11,7 +11,7 @@ LABEL="local.nothering-tun.helper"
 PLIST="/Library/LaunchDaemons/$LABEL.plist"
 PIDF="/var/run/nothering-tun.pid"
 LOG="/var/log/nothering-tun.log"
-FILES="tun helper.sh config.json sing-box nothering-p2p-link p2p-secret VERSION"
+FILES="tun helper.sh config.json no-quic.json sing-box nothering-p2p-link p2p-secret VERSION"
 
 [ "$(id -u)" -eq 0 ] || { echo "install.sh has to run as root: use Set Up in Nothering Link."; exit 1; }
 for f in $FILES; do [ -f "$SRC/$f" ] || { echo "missing from the app: $f"; exit 1; }; done
@@ -29,7 +29,7 @@ mkdir -p "$DEST" || { echo "can't create $DEST"; exit 1; }
 for f in $FILES; do cp "$SRC/$f" "$DEST/$f" || { echo "copy failed: $f"; exit 1; }; done
 chown -R root:wheel "$DEST"
 chmod 755 "$DEST" "$DEST/tun" "$DEST/helper.sh" "$DEST/sing-box" "$DEST/nothering-p2p-link"
-chmod 644 "$DEST/config.json" "$DEST/VERSION"
+chmod 644 "$DEST/config.json" "$DEST/no-quic.json" "$DEST/VERSION"
 chmod 600 "$DEST/p2p-secret"
 # An app that arrived by AirDrop or a download is quarantined, and so are copies made from it.
 xattr -dr com.apple.quarantine "$DEST" 2>/dev/null

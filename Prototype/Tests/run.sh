@@ -1,7 +1,8 @@
 #!/bin/bash
 # Checks the Mac side without an iPhone. Builds the link tool and a stand-in for the iPhone app
 # (the same proxy and peer link, run on this Mac), then sends TCP, UDP and bursts of connections
-# through them, restarts the stand-in's listener, and switches its proxy off.
+# through them, ends streams from either side, restarts the stand-in's listener, and switches its
+# proxy off. Before that: the UDP translation, and what the helper decides (helper_test.sh).
 #
 #   Prototype/Tests/run.sh [burst size, 100 by default]
 #
@@ -26,6 +27,7 @@ echo "building…"
 "${SWIFT[@]}" -parse-as-library -o translation-checks "$HERE/TranslationChecks.swift" "$ROOT/Prototype/MacLink/DatagramTranslation.swift"
 
 ./translation-checks
+"$HERE/helper_test.sh"
 
 openssl rand -hex 32 > secret
 rm -f state.json
