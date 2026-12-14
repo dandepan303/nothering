@@ -13,6 +13,7 @@ fastlane/README.md
 
 # Peer-to-peer link secret, generated per machine
 iOS/App/PeerSecret.swift
+/secret
 
 # The built Mac app (it holds the pairing secret)
 Prototype/build/

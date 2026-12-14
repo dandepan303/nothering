@@ -5,17 +5,21 @@ A working prototype of a third way for the Mac to reach the iPhone's proxy: peer
 
 ## What changed
 
-**iPhone app** (`iOS/App`)
+**iPhone app** (`iOS/App`, and one addition to `ProxyCore`)
 
-- `PeerTransport.swift`: the Bonjour service type, the connection parameters (TCP + TLS with a
-  pre-shared key, `includePeerToPeer`), and a byte pipe between two `NWConnection`s.
-- `PeerLink.swift`: an `NWListener` advertising the service, piping each peer connection to the
-  proxy's own port on loopback. `ProxyServer` is unchanged.
-- `ProxyController.swift`: starts and stops `PeerLink` with the proxy; counts peer connections apart
-  from usbmux ones, which both arrive on `lo0`, and counts a Mac on the wireless link as present;
-  starts the proxy with the app unless it was stopped by hand. Whether the proxy stays on after the
-  last Mac leaves is the opt-in "Keep running without a Mac" setting, merged in from the
-  `keep-proxy-running` branch (off by default, as upstream behaves today).
+- `PeerTransport.swift`: the Bonjour service type and the connection parameters (TCP + TLS with a
+  pre-shared key, `includePeerToPeer`, keepalive that drops a vanished peer in about 20 seconds).
+  The listener stays off the cellular interface.
+- `PeerLink.swift`: an `NWListener` advertising the service, handing each peer connection to the
+  proxy.
+- `ProxyServer.serve(_:link:)` (`ProxyCore`): serves a connection accepted elsewhere as it serves
+  a client of its own. Before this, each peer connection was piped to the proxy's port on
+  loopback, which cost the iPhone two more sockets and a copy of every byte per connection.
+- `ProxyController.swift`: starts and stops `PeerLink` with the proxy. A peer connection carried
+  by the cable of a plugged-in iPhone counts as USB, and one carried by the radio counts the Mac
+  as present; starts the proxy with the app unless it was stopped by hand. Whether the proxy
+  stays on after the last Mac leaves is the opt-in "Keep running without a Mac" setting, merged
+  in from the `keep-proxy-running` branch (off by default, as upstream behaves today).
 - `ContentView.swift`: a "Mac connected wirelessly" label.
 - `Project.swift`: `NSBonjourServices`, and team, bundle prefix and display name from the
   environment, so a fork builds under its own IDs.
@@ -24,9 +28,20 @@ A working prototype of a third way for the Mac to reach the iPhone's proxy: peer
 
 A standalone command-line tool, because rebuilding the system extension needs a paid developer
 account. It browses for the service, connects with the same parameters, and serves the iPhone's
-proxy on a local SOCKS5 port. TCP `CONNECT` is passed straight on; `UDP ASSOCIATE` is translated
-to the proxy's framed-UDP command (`0x83`). In Nothering proper this would be a transport in
-`PhoneLink` next to USB and hotspot.
+proxy on a local SOCKS5 port. In Nothering proper this would be a transport in `PhoneLink` next
+to USB and hotspot.
+
+- `main.swift`: finding the iPhone, the local port, and the state file.
+- `Session.swift`: one client and its connection to the iPhone. TCP `CONNECT` is passed straight
+  on; `UDP ASSOCIATE` is translated to the proxy's framed-UDP command (`0x83`), with a limit on
+  how much may wait to be sent.
+- `DatagramTranslation.swift`: that translation, on its own so it can be checked.
+- `PhoneWatch.swift`: the proxy's event stream (`0x84`), kept open while the link is in use, so
+  the Mac knows at once when the proxy is stopped on the iPhone.
+
+The state file says, about once a second, whether the iPhone is in sight, what carries the link,
+when the iPhone was last heard from (`answered`), how many connections are open and how many of
+those it hasn't answered yet (`pending`).
 
 ## Trying it
 
@@ -40,13 +55,27 @@ printf 'enum PeerSecret {\n  static let value = "%s"\n}\n' "$(cat secret)" > iOS
 TUIST_TEAM_ID=<your team> TUIST_BUNDLE_PREFIX=<your.prefix> TUIST_DISPLAY_NAME="Nothering P2P" tuist generate
 # build and run the NotheringiOS scheme on an iPhone, then on the Mac:
 
-swiftc -O -swift-version 5 -o nothering-p2p-link Prototype/MacLink/main.swift Prototype/MacLink/Session.swift iOS/App/PeerTransport.swift
+swiftc -O -swift-version 5 -o nothering-p2p-link Prototype/MacLink/*.swift iOS/App/PeerTransport.swift
 ./nothering-p2p-link --secret-file secret --port 11081
 curl --socks5-hostname 127.0.0.1:11081 https://ipinfo.io/org
 ```
 
 `--wireless-only` keeps the link off the cable's own network interface, to test the radio while
 the iPhone is plugged in.
+
+Without a developer account that stays signed in to Xcode, `Prototype/build-ios.sh secret` builds
+the iPhone app as an unsigned `.ipa` for a tool that signs and installs it (Sideloadly, AltStore).
+
+## Checking it without an iPhone
+
+```sh
+Prototype/Tests/run.sh
+```
+
+builds the link tool and a stand-in for the iPhone app (the same proxy and peer link, run on the
+Mac under a service type of its own, so it never meets a real iPhone or an installed link), and
+sends TCP, UDP and bursts of connections through them, restarts the stand-in's listener, and
+switches its proxy off.
 
 ## The whole Mac side as one app
 
@@ -55,8 +84,11 @@ itself, the rest of `Prototype/` wraps it:
 
 - `Helper/`: `helper.sh` runs as root from a LaunchDaemon. It keeps the link tool running, and when
   the Mac has no Wi-Fi or Ethernet address and the iPhone answers, it brings up a sing-box TUN
-  (`config.json`: a TUN inbound with a SOCKS outbound to the tool's port) and publishes a network
-  service so macOS sees a network (see #67 for why that is needed). `tun` does the switching;
+  (`config.json`: a TUN inbound with a SOCKS outbound to the tool's port; private and multicast
+  addresses are refused rather than sent to the iPhone) and publishes a network service so macOS
+  sees a network (see #67 for why that is needed). While the interface is on, it goes by when the
+  link last heard from the iPhone, and turns the interface off only once nothing has come from it
+  for 12 seconds and it doesn't answer when asked. `tun` does the switching;
   `install.sh` and `uninstall.sh` put the helper in `/usr/local/libexec/nothering-tun` and take it out.
 - `MacApp/Monitor.swift`: "Nothering Link", a menu bar app that shows which link carries the Mac's
   traffic, holds the settings, and sets the helper up.
@@ -87,9 +119,21 @@ Tested on an iPhone 17 Pro and macOS 27.2.1.
   connection that the iPhone's own speed test put at 9.5 Mbps. The link's ceiling on a faster
   connection is not measured.
 - A new connection costs about 40 ms over the radio (the TLS handshake).
+- Bursts are the weak point. Every proxied connection is its own lookup, TCP connection and TLS
+  handshake, and in the system log of a day's use the link brought up 15 to 45 of them a second.
+  An app that opens 150 at once (or every app reconnecting after the Mac wakes) queues for
+  seconds. The helper used to take that for the iPhone being gone: its own check waited in the
+  same queue, missed three times, and it turned the interface off, which cut every working
+  connection and made every app reconnect at once. That loop is what the change to the helper's
+  check above removes; the queue itself is still there.
+- More than 128 connections to the link's local port in the same instant are refused by the
+  system (the listen queue is full) before the link sees them. The clients retry.
 
 ## What is not done
 
+- Multiplexing. Carrying every proxied connection as a stream inside a few long-lived connections
+  to the iPhone would take the lookup and the handshake out of each one, and with them the queue
+  that bursts build up.
 - Pairing. The key is compiled in for one Mac.
 - Handling a denied local network permission.
 - Any test of what iOS does to the listener after long lock times, suspension, or termination.
