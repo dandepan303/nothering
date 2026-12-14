@@ -50,7 +50,8 @@ stop.setEventHandler {
   link.stop()
   server.send(.stopped)
   server.stop()
-  exit(0)
+  // The app goes on running after it stops the proxy; leaving at once would cut off what it just sent.
+  DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { exit(0) }
 }
 stop.resume()
 let restart = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)

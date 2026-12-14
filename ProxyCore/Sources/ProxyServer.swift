@@ -133,7 +133,8 @@ public final class ProxyServer {
   }
 
   /// Serves a connection that something else accepted (the peer-to-peer listener), as it serves a
-  /// client of its own. The connection must not be started yet: it runs on this server's queue.
+  /// client of its own, except that the connection ends whole (see `WholeStream`).
+  /// The connection must not be started yet: it runs on this server's queue.
   /// `link` is asked once the connection is up, since what carries it isn't known before then;
   /// `nil` keeps it out of the per-link counts.
   public func serve(_ connection: NWConnection, link: @escaping (NWConnection) -> Link?) {
@@ -147,7 +148,7 @@ public final class ProxyServer {
         case .ready:
           arriving[id] = nil
           connection.stateUpdateHandler = nil
-          register(Session(client: connection, server: self), link: link(connection))
+          register(Session(client: WholeStream(connection), server: self), link: link(connection))
         case .failed, .cancelled:
           arriving[id] = nil
           connection.cancel()

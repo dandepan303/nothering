@@ -98,6 +98,43 @@ async def datagram(port):
         writer.close()
 
 
+async def connect(port):
+    reader, writer = await greet()
+    writer.write(b"\x05\x01\x00\x01" + LOOPBACK + struct.pack(">H", port))
+    if (await reader.readexactly(10))[1] != 0:
+        raise ConnectionError("request rejected")
+    return reader, writer
+
+
+async def ends(tcp_port):
+    """What happens at the end of a stream, which the TLS between the Mac and the iPhone can't carry."""
+    # The far server answers and closes: the client must see the end without closing anything itself.
+    reader, writer = await connect(tcp_port)
+    writer.write(b"bye\n")
+    line = await reader.readline()
+    try:
+        rest = await asyncio.wait_for(reader.read(), 4)
+        check(line == b"echo bye\n" and rest == b"", "ends: when the far server closes, the client gets everything and then the end")
+    except asyncio.TimeoutError:
+        check(False, "ends: when the far server closes, the client sees the end")
+    writer.close()
+    # The client finishes sending and the far server says nothing more: the session must not stay open.
+    async def silent(reader, writer):
+        await reader.read()
+        writer.close()
+    server = await asyncio.start_server(silent, "127.0.0.1", 0)
+    reader, writer = await connect(server.sockets[0].getsockname()[1])
+    writer.write(b"done")
+    writer.write_eof()
+    try:
+        await asyncio.wait_for(reader.read(), 9)
+        check(True, "ends: a client that finished sending is let go once the far side is quiet")
+    except asyncio.TimeoutError:
+        check(False, "ends: a client that finished sending is let go once the far side is quiet")
+    writer.close()
+    server.close()
+
+
 class EchoDatagrams(asyncio.DatagramProtocol):
     def connection_made(self, transport):
         self.transport = transport
@@ -129,7 +166,9 @@ async def main():
     except Exception as error:
         check(False, f"UDP: a datagram goes through ({error!r})")
 
+    await ends(tcp_port)
     await burst(tcp_port, BURST, "burst")
+    check(await until(lambda s: s["active"] == 0, 8), "state: no session stays open once its connection has ended")
     check(await until(lambda s: time.time() - s["answered"] < 5 and s["pending"] == 0, 5), "state: the iPhone was heard from, and nothing is left pending")
     check(await until(lambda s: s["watching"], 8), "state: the event stream is open")
 
@@ -141,6 +180,8 @@ async def main():
     await burst(tcp_port, BURST, "burst again")
 
     # The proxy is switched off on the stand-in: the link hears it on the event stream.
+    print("        (event stream open right after the restart and bursts: %s)" % state()["watching"])
+    check(await until(lambda s: s["watching"], 8), "state: the event stream is open again after the restart")
     os.kill(PHONE_PID, signal.SIGUSR1)
     check(await until(lambda s: s["answered"] == 0, 4), "state: the link knows at once that the proxy was stopped")
     try:

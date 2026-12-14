@@ -15,6 +15,8 @@ import Network
 final class ClientSession {
   /// How long the iPhone gets to answer the greeting.
   private static let greetingTimeout: TimeInterval = 10
+  /// How long the iPhone may stay quiet, once the client has finished sending, before the session closes.
+  private static let quietAfterClientEnd: TimeInterval = 2
   /// Datagrams waiting to go to the iPhone, beyond which new ones are dropped, as a full queue
   /// would: a client that sends faster than the link carries would otherwise fill memory.
   private static let datagramBacklogLimit = 512 * 1024
@@ -25,7 +27,8 @@ final class ClientSession {
   private let queue: DispatchQueue
   private var onClose: (() -> Void)?
   private var isClosed = false
-  private var finishedDirections = 0
+  private var clientEnded = false
+  private var quiet: DispatchWorkItem?
   private var timeout: DispatchWorkItem?
 
   private var clientGreeted = false
@@ -94,6 +97,7 @@ final class ClientSession {
     guard !isClosed else { return }
     isClosed = true
     timeout?.cancel()
+    quiet?.cancel()
     udpSource?.cancel() // closes the socket
     udpSource = nil
     client.cancel()
@@ -182,12 +186,13 @@ final class ClientSession {
       guard let self, !self.isClosed else { return }
       if let data, !data.isEmpty {
         self.onBytes?(towardsPhone, data.count)
+        if !towardsPhone, self.clientEnded { self.closeOnceQuiet() }
         sink.send(content: data, completion: .contentProcessed { [weak self] sendError in
           guard let self, !self.isClosed else { return }
           if sendError != nil || error != nil {
             self.close()
           } else if isComplete {
-            self.finish(sink)
+            self.ended(towardsPhone: towardsPhone)
           } else {
             self.pump(from: source, to: sink, towardsPhone: towardsPhone)
           }
@@ -195,18 +200,42 @@ final class ClientSession {
       } else if error != nil {
         self.close()
       } else if isComplete {
-        self.finish(sink)
+        self.ended(towardsPhone: towardsPhone)
       } else {
         self.pump(from: source, to: sink, towardsPhone: towardsPhone)
       }
     }
   }
 
-  /// One direction reached its end: pass that on, and close once both have.
-  private func finish(_ sink: NWConnection) {
-    sink.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
-    finishedDirections += 1
-    if finishedDirections == 2 { close() }
+  /// One direction reached its end.
+  ///
+  /// The connection to the iPhone is TLS, which Network.framework doesn't end one way only: an
+  /// end sent on it never arrives. Passed on as on a plain connection, neither side ever learned
+  /// the other had finished, and every connection that ended normally stayed open on the Mac and
+  /// on the iPhone for good, hundreds of them within the hour.
+  ///
+  /// So when the iPhone's side ends, its connection is gone altogether: the client is told, and
+  /// the session closes. When the client's side ends, that can't be passed on; what the iPhone is
+  /// still sending is let through, and once it has been quiet for a while the session closes,
+  /// which is what tells the iPhone. A client that finishes sending and only then expects an
+  /// answer doesn't get one: that takes saying "end" inside the stream, which this doesn't do yet.
+  private func ended(towardsPhone: Bool) {
+    if towardsPhone {
+      clientEnded = true
+      closeOnceQuiet()
+    } else {
+      client.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+        self?.close()
+      })
+    }
+  }
+
+  /// Closes the session unless the iPhone sends something first.
+  private func closeOnceQuiet() {
+    quiet?.cancel()
+    let quiet = DispatchWorkItem { [weak self] in self?.close() }
+    self.quiet = quiet
+    queue.asyncAfter(deadline: .now() + Self.quietAfterClientEnd, execute: quiet)
   }
 
   // MARK: UDP
