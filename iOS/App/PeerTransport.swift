@@ -7,6 +7,11 @@ import Network
 /// same file.
 enum PeerTransport {
   static let serviceType = "_nothering-p2p._tcp"
+  /// The SOCKS5 method a Mac offers in the greeting that opens a connection, beside "no
+  /// authentication" (0x00), when it can multiplex. An iPhone that can too answers with it, and
+  /// the connection carries `PeerMux` frames from then on; one that can't answers 0x00 as it
+  /// always did, and the connection is a single session.
+  static let multiplexMethod: UInt8 = 0x80
 
   /// Where connection failures are reported, when someone is listening.
   static var onFailure: ((String) -> Void)?

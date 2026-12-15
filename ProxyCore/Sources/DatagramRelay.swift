@@ -14,12 +14,16 @@ final class DatagramRelay {
   private static let maxPeers = 256
   /// Datagrams kept per peer until its connection is ready, to resend if it falls back to NAT64.
   private static let maxUnconfirmed = 32
+  /// Replies waiting to be written to the client, beyond which new ones are dropped, as a full
+  /// queue would: a client that takes them slower than they arrive would otherwise fill memory.
+  private static let backlogLimit = 512 * 1024
 
   private let client: ByteStream
   private unowned let server: ProxyServer
   private let onClose: () -> Void
   private var peers: [Peer: NWConnection] = [:]
   private var unconfirmed: [Peer: [Data]] = [:]
+  private var backlog = 0
   private var closed = false
 
   init(client: ByteStream, server: ProxyServer, onClose: @escaping () -> Void) {
@@ -108,9 +112,12 @@ final class DatagramRelay {
   private func receive(from connection: NWConnection, peer: Peer) {
     connection.receiveMessage { [weak self] data, _, _, error in
       guard let self, !closed, peers[peer] === connection else { return }
-      if let data, !data.isEmpty, let frame = DatagramFrame.encode(data, host: peer.host, port: peer.port) {
+      if let data, !data.isEmpty, let frame = DatagramFrame.encode(data, host: peer.host, port: peer.port),
+         backlog + frame.count <= Self.backlogLimit {
         server.record(bytes: data.count, upstream: false)
+        backlog += frame.count
         client.write(frame) { [weak self] error in
+          self?.backlog -= frame.count
           if error != nil { self?.onClose() }
         }
       }

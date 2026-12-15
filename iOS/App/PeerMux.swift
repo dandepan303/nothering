@@ -9,7 +9,7 @@ import Foundation
 ///   open    the Mac starts a stream; it chooses the IDs, which only go up
 ///   data    bytes of the stream, counted against the receiver's window
 ///   end     this side has finished sending; the other direction goes on
-///   reset   the stream is gone both ways
+///   reset   the stream is gone both ways (what was sent before it can still be read)
 ///   window  the reader took this many bytes (UInt32) out of its buffer: as many more may be sent
 ///
 /// Every stream starts with `initialWindow` bytes of credit each way. A writer that has used its
@@ -30,7 +30,7 @@ final class PeerMux {
   }
 
   enum Failure: Error, Equatable {
-    /// The other side reset the stream.
+    /// The other side let go of the stream.
     case reset
     /// The connection the stream was in is gone.
     case connectionClosed
@@ -327,14 +327,11 @@ final class PeerMuxStream {
   }
 
   /// The stream can't go on. What was written and not sent is lost, and the writers are told.
-  /// If the other side had already finished, what it sent can still be read to its end.
+  /// What had arrived can still be read, and then the reader is told too: a far server's last
+  /// bytes often come just ahead of the reset that says it is gone.
   func fail(_ failure: PeerMux.Failure) {
     guard self.failure == nil, !isCancelled else { return }
     self.failure = failure
-    if !remoteEnded || failure == .reset {
-      buffer = Data()
-      taken = 0
-    }
     let writes = pendingWrites
     pendingWrites.removeAll()
     for write in writes {
@@ -352,12 +349,13 @@ final class PeerMuxStream {
     isFulfillingRead = true
     defer { isFulfillingRead = false }
     while let request = pendingRead {
-      if let failure, buffered == 0 || !remoteEnded {
+      if buffered == 0, !remoteEnded, let failure {
         pendingRead = nil
         request.completion(nil, false, failure)
         continue
       }
-      guard buffered >= max(request.minimum, 1) || remoteEnded else { return }
+      // At the end, or once the stream has failed, a read gets what is left, short of its minimum.
+      guard buffered >= max(request.minimum, 1) || remoteEnded || failure != nil else { return }
       let count = min(request.maximum, buffered)
       let chunk: Data
       if count == 0 {

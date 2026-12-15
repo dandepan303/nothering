@@ -324,6 +324,18 @@ func resetsEndBothWays() {
   check(third.violations.isEmpty, "data and an end for a stream reset meanwhile are not a fault")
   check(keptReader.data == Data("kept".utf8), "and the stream beside it is untouched")
 
+  // What was sent before a reset is still read: a far server's last bytes come just ahead of it.
+  let fourth = Pair()
+  let asking = fourth.mac.open()!
+  fourth.run()
+  _ = Written(fourth.accepted[0], Data("the answer".utf8))
+  fourth.accepted[0].cancel()
+  fourth.run()
+  let unread = Written(asking, Data("too late".utf8))
+  check(unread.error as? PeerMux.Failure == .reset, "after a reset, writing fails at once")
+  let lateReader = Reader(asking, chunk: 4)
+  check(lateReader.data == Data("the answer".utf8) && lateReader.error as? PeerMux.Failure == .reset, "what arrived ahead of a reset is read first, and then the reset")
+
   // Cancelling again, or after a reset, says nothing more.
   let quiet = third.carriedToPhone
   doomed.cancel()
@@ -474,7 +486,7 @@ func aDyingConnectionFailsItsStreams() {
   let after = Written(reading, Data("x".utf8))
   check(after.error != nil, "a write after the connection died fails")
   let late = Reader(finished)
-  check(late.data == Data("last words".utf8) && late.ended, "what a finished stream had received can still be read to its end")
+  check(late.data == Data("last words".utf8) && late.ended && late.error == nil, "what a finished stream had received can still be read to its end")
   let wire = pair.toPhone.count
   reading.cancel()
   writing.cancel()
