@@ -133,16 +133,6 @@ browser.stateUpdateHandler = { state in
 }
 browser.start(queue: queue)
 
-// Serve it on loopback only.
-let localParameters = NWParameters.tcp
-localParameters.allowLocalEndpointReuse = true
-localParameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
-let listener: NWListener
-do {
-  listener = try NWListener(using: localParameters)
-} catch {
-  fail("can't listen on 127.0.0.1:\(port): \(error)")
-}
 /// A connection to the iPhone as it was last seen, which stays usable for a short while after it
 /// goes out of sight. Nil once it has been out of sight for longer.
 func connectToPhone() -> NWConnection? {
@@ -152,7 +142,9 @@ func connectToPhone() -> NWConnection? {
 
 // The iPhone's proxy says on its event stream when it is stopped or its app is closed.
 var phoneStopped = false
-let links = PhoneLinks(queue: queue, offersMultiplexing: multiplexes, connect: connectToPhone)
+// The tests don't wait half a minute to see an unused connection closed.
+let idleTimeout = ProcessInfo.processInfo.environment["NOTHERING_P2P_IDLE"].flatMap { TimeInterval($0) } ?? 30
+let links = PhoneLinks(queue: queue, offersMultiplexing: multiplexes, idleTimeout: idleTimeout, connect: connectToPhone)
 links.log = { log($0) }
 // Whatever arrives on a connection that is shared says the iPhone is there, whoever it is for.
 links.onHeard = {
@@ -165,11 +157,13 @@ let watch = PhoneWatch(queue: queue, connect: connectToPhone, onEvent: { event i
   lastAnswered = .distantPast
 })
 
-listener.newConnectionHandler = { client in
+// Serve it on loopback only.
+func accept(_ fd: Int32) {
   guard phones.first != nil || Date().timeIntervalSince(lastSeen) < grace else {
-    client.cancel()
+    close(fd)
     return
   }
+  let client = SocketStream(fd: fd, queue: queue)
   lastClient = Date()
   var id: ObjectIdentifier?
   let pipe = ClientSession(client: client, links: links, queue: queue) {
@@ -198,18 +192,13 @@ listener.newConnectionHandler = { client in
   }
   pipe.start()
 }
-listener.stateUpdateHandler = { state in
-  switch state {
-  case .ready:
-    log("serving the iPhone's proxy on 127.0.0.1:\(port)")
-  case .failed(let error):
-    log("local listener failed: \(error)")
-    exit(1)
-  default:
-    break
-  }
+let listener: LocalListener
+do {
+  listener = try LocalListener(port: port) { fd in queue.async { accept(fd) } }
+  log("serving the iPhone's proxy on 127.0.0.1:\(port)")
+} catch {
+  fail("can't listen on 127.0.0.1:\(port): \(error)")
 }
-listener.start(queue: queue)
 
 // The setting changed: start over with it. The helper starts the link again within seconds.
 let viaTimer = DispatchSource.makeTimerSource(queue: queue)

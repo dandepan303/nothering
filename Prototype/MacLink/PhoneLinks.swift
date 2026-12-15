@@ -1,32 +1,10 @@
 import Foundation
 import Network
 
-/// What a session talks to the iPhone through: a stream inside a multiplexed connection, or a
-/// connection of its own when the iPhone doesn't multiplex.
-protocol PhoneSide: AnyObject {
-  /// Mirrors `NWConnection.receive`: delivers between `minimum` and `maximum` bytes, or fewer at the end.
-  func read(minimum: Int, maximum: Int, completion: @escaping (Data?, _ isComplete: Bool, Error?) -> Void)
-  func write(_ data: Data, completion: @escaping (Error?) -> Void)
-  /// Ends the sending side only. A stream can; a connection of its own can't (see `ClientSession`).
-  func writeEOF()
-  func cancel()
-}
-
-extension PeerMuxStream: PhoneSide {}
-
-extension NWConnection: PhoneSide {
-  func read(minimum: Int, maximum: Int, completion: @escaping (Data?, Bool, Error?) -> Void) {
-    receive(minimumIncompleteLength: minimum, maximumLength: maximum) { data, _, isComplete, error in
-      completion(data, isComplete, error)
-    }
-  }
-
-  func write(_ data: Data, completion: @escaping (Error?) -> Void) {
-    send(content: data, completion: .contentProcessed { completion($0) })
-  }
-
-  func writeEOF() {}
-}
+// A session talks to the iPhone through a `ByteStream` (the proxy's own, compiled into this tool
+// with its socket): a stream inside a multiplexed connection, or a connection of the session's
+// own when the iPhone doesn't multiplex.
+extension PeerMuxStream: ByteStream {}
 
 /// The Mac's connections to the iPhone.
 ///
@@ -39,7 +17,7 @@ extension NWConnection: PhoneSide {
 final class PhoneLinks {
   /// A session's way to the iPhone.
   struct Way {
-    let side: PhoneSide
+    let side: ByteStream
     /// The connection that carries it: the stream's, or the session's own.
     let connection: NWConnection
     /// Whether it is a stream, which has yet to be greeted, or a connection of the session's
@@ -80,6 +58,8 @@ final class PhoneLinks {
   private final class Link {
     let connection: PeerMuxConnection
     let since = Date()
+    /// When anything last arrived on it.
+    var heard = Date()
     /// Takes no new streams, and closes once the ones it has are gone.
     var isRetiring = false
     var idle: DispatchWorkItem?
@@ -96,9 +76,10 @@ final class PhoneLinks {
   /// Once the least loaded connection carries this many streams, another is opened beside it:
   /// streams on one connection wait for each other's lost packets.
   static let crowd = 8
-  /// A connection with no stream on it for this long is closed. The radio stays busy while a
-  /// connection is open, so an unused link holds none, as before.
-  static let idleTimeout: TimeInterval = 30
+  /// A connection with no stream on it for this long is closed (30 seconds, unless a test says
+  /// otherwise). The radio stays busy while a connection is open, so an unused link holds none,
+  /// as before.
+  private let idleTimeout: TimeInterval
   /// How long the iPhone gets to answer a new connection's greeting.
   static let answerTimeout: TimeInterval = 10
   /// A connection is only given up for a better path once it is this old, so paths that keep
@@ -128,9 +109,10 @@ final class PhoneLinks {
 
   /// `connect` makes a connection to the iPhone, not yet started, or nil while it isn't in sight.
   /// Without `offersMultiplexing` the greeting is the one from before multiplexing.
-  init(queue: DispatchQueue, offersMultiplexing: Bool = true, connect: @escaping () -> NWConnection?) {
+  init(queue: DispatchQueue, offersMultiplexing: Bool = true, idleTimeout: TimeInterval = 30, connect: @escaping () -> NWConnection?) {
     self.queue = queue
     self.offersMultiplexing = offersMultiplexing
+    self.idleTimeout = idleTimeout
     self.connect = connect
   }
 
@@ -148,6 +130,19 @@ final class PhoneLinks {
       if mode == .single || attempts.isEmpty { attempt() }
     }
     return request
+  }
+
+  /// A session's greeting went unanswered on a stream for as long as it waits. The iPhone's
+  /// proxy answers a greeting at once, so if nothing at all came over that connection meanwhile,
+  /// the connection is what is wrong: an iPhone that went out of range leaves it open until TCP
+  /// gives up, which takes far longer. It is dropped, and the next session makes a new one, as
+  /// every session did before connections were shared.
+  func unanswered(on connection: NWConnection) {
+    guard let link = links.first(where: { $0.connection.connection === connection }),
+          Date().timeIntervalSince(link.heard) >= Self.answerTimeout - 1
+    else { return }
+    log?("nothing from the iPhone on \(connection.endpoint) for \(Int(Date().timeIntervalSince(link.heard))) seconds: dropping it")
+    link.connection.close()
   }
 
   // MARK: Streams
@@ -177,7 +172,10 @@ final class PhoneLinks {
     let muxed = PeerMuxConnection(connection, opens: true)
     let link = Link(muxed)
     links.append(link)
-    muxed.onReceive = { [weak self] _ in self?.onHeard?() }
+    muxed.onReceive = { [weak self, weak link] _ in
+      link?.heard = Date()
+      self?.onHeard?()
+    }
     muxed.onClose = { [weak self, weak link] in
       guard let self, let link else { return }
       link.idle?.cancel()
@@ -201,7 +199,7 @@ final class PhoneLinks {
       close(link)
     }
     link.idle = idle
-    queue.asyncAfter(deadline: .now() + Self.idleTimeout, execute: idle)
+    queue.asyncAfter(deadline: .now() + idleTimeout, execute: idle)
   }
 
   private func retire(_ link: Link) {

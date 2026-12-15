@@ -23,10 +23,12 @@ final class ClientSession {
   /// would: a client that sends faster than the link carries would otherwise fill memory.
   private static let datagramBacklogLimit = 512 * 1024
 
-  private let client: NWConnection
+  private let client: ByteStream
   private let links: PhoneLinks
   private var request: PhoneLinks.Request?
-  private var peer: PhoneSide?
+  private var peer: ByteStream?
+  /// The connection that carries `peer`.
+  private var carrier: NWConnection?
   /// Whether the iPhone side is a stream, which ends one way, or a connection of the session's
   /// own, which doesn't (see `clientEnded`).
   private var isStream = false
@@ -55,7 +57,8 @@ final class ClientSession {
   /// Called with each chunk relayed: whether it went towards the iPhone, and its size.
   var onBytes: ((Bool, Int) -> Void)?
 
-  init(client: NWConnection, links: PhoneLinks, queue: DispatchQueue, onClose: @escaping () -> Void) {
+  /// `client` is used on `queue`, as everything here is.
+  init(client: ByteStream, links: PhoneLinks, queue: DispatchQueue, onClose: @escaping () -> Void) {
     self.client = client
     self.links = links
     self.queue = queue
@@ -63,17 +66,11 @@ final class ClientSession {
   }
 
   func start() {
-    client.stateUpdateHandler = { [weak self] state in
-      switch state {
-      case .ready: self?.readClientGreeting()
-      case .failed, .cancelled: self?.close()
-      default: break
-      }
-    }
-    client.start(queue: queue)
+    readClientGreeting()
     // An iPhone that went out of range never answers.
     let timeout = DispatchWorkItem { [weak self] in
       guard let self, !self.greeted else { return }
+      if self.isStream, !self.phoneGreeted, let carrier = self.carrier { self.links.unanswered(on: carrier) }
       self.close()
     }
     self.timeout = timeout
@@ -85,6 +82,7 @@ final class ClientSession {
       }
       guard let way else { return self.close() }
       self.peer = way.side
+      self.carrier = way.connection
       self.isStream = way.isStream
       if way.isStream {
         // A stream is new to the iPhone's proxy, which expects a greeting on it as on a connection.
@@ -124,7 +122,7 @@ final class ClientSession {
       guard header[0] == 0x05 else { return close() }
       readClient(Int(header[1])) { [self] methods in
         guard methods.contains(0x00) else {
-          return client.send(content: Data([0x05, 0xFF]), completion: .contentProcessed { [weak self] _ in self?.close() })
+          return client.write(Data([0x05, 0xFF])) { [weak self] _ in self?.close() }
         }
         clientGreeted = true
         answerGreeting()
@@ -196,8 +194,8 @@ final class ClientSession {
 
   // MARK: TCP
 
-  private func pumpToPhone(_ peer: PhoneSide) {
-    client.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+  private func pumpToPhone(_ peer: ByteStream) {
+    client.read(minimum: 1, maximum: 65536) { [weak self] data, isComplete, error in
       guard let self, !self.isClosed else { return }
       if let data, !data.isEmpty {
         self.onBytes?(true, data.count)
@@ -223,13 +221,13 @@ final class ClientSession {
     }
   }
 
-  private func pumpToClient(_ peer: PhoneSide) {
+  private func pumpToClient(_ peer: ByteStream) {
     peer.read(minimum: 1, maximum: 65536) { [weak self] data, isComplete, error in
       guard let self, !self.isClosed else { return }
       if let data, !data.isEmpty {
         self.onBytes?(false, data.count)
         if self.clientHasEnded, !self.isStream { self.closeOnceQuiet() }
-        self.client.send(content: data, completion: .contentProcessed { [weak self] sendError in
+        self.client.write(data) { [weak self] sendError in
           guard let self, !self.isClosed else { return }
           if sendError != nil || error != nil {
             self.close()
@@ -238,7 +236,7 @@ final class ClientSession {
           } else {
             self.pumpToClient(peer)
           }
-        })
+        }
       } else if error != nil {
         self.close()
       } else if isComplete {
@@ -272,10 +270,9 @@ final class ClientSession {
   /// may still be sending; a connection of the session's own is gone altogether by now.
   private func phoneEnded() {
     phoneHasEnded = true
-    client.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
-      guard let self else { return }
-      if !self.isStream || self.clientHasEnded { self.close() }
-    })
+    // Everything for the client has been written by now, so its end goes out at once.
+    client.writeEOF()
+    if !isStream || clientHasEnded { close() }
   }
 
   /// Closes the session unless the iPhone sends something first.
@@ -288,7 +285,7 @@ final class ClientSession {
 
   // MARK: UDP
 
-  private func associate(_ peer: PhoneSide) {
+  private func associate(_ peer: ByteStream) {
     // A UDP port on loopback for this client's datagrams.
     let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
     guard fd >= 0 else { return reply(0x01) }
@@ -332,7 +329,7 @@ final class ClientSession {
   }
 
   /// Datagrams from the client, on to the iPhone as frames.
-  private func readDatagrams(to peer: PhoneSide) {
+  private func readDatagrams(to peer: ByteStream) {
     var buffer = [UInt8](repeating: 0, count: 65536)
     while true {
       var from = sockaddr_in()
@@ -356,7 +353,7 @@ final class ClientSession {
   }
 
   /// Frames from the iPhone, back to the client as datagrams.
-  private func readFrame(from peer: PhoneSide) {
+  private func readFrame(from peer: ByteStream) {
     readPhone(2) { [self] prefix in
       readPhone(DatagramTranslation.bodyLength(prefix)) { [self] body in
         if var to = udpClient {
@@ -375,7 +372,7 @@ final class ClientSession {
 
   /// The association lasts as long as the client keeps its TCP connection open.
   private func watchClient() {
-    client.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self] _, _, isComplete, error in
+    client.read(minimum: 1, maximum: 1024) { [weak self] _, isComplete, error in
       guard let self, !self.isClosed else { return }
       if isComplete || error != nil { self.close() } else { self.watchClient() }
     }
@@ -385,7 +382,7 @@ final class ClientSession {
 
   private func readClient(_ count: Int, _ completion: @escaping ([UInt8]) -> Void) {
     guard count > 0 else { return completion([]) }
-    client.receive(minimumIncompleteLength: count, maximumLength: count) { [weak self] data, _, _, _ in
+    client.read(minimum: count, maximum: count) { [weak self] data, _, _ in
       guard let self, !self.isClosed else { return }
       guard let data, data.count == count else { return self.close() }
       completion([UInt8](data))
@@ -393,10 +390,10 @@ final class ClientSession {
   }
 
   private func sendClient(_ bytes: [UInt8], then next: @escaping () -> Void) {
-    client.send(content: Data(bytes), completion: .contentProcessed { [weak self] error in
+    client.write(Data(bytes)) { [weak self] error in
       guard let self, !self.isClosed else { return }
       error == nil ? next() : self.close()
-    })
+    }
   }
 
   private func readPhone(_ count: Int, _ completion: @escaping ([UInt8]) -> Void) {
