@@ -22,8 +22,10 @@ mkdir -p "$OUT"
 cd "$OUT"
 echo "building…"
 "${SWIFT[@]}" -parse-as-library -emit-module -emit-library -module-name ProxyCore -o libProxyCore.dylib "$ROOT"/ProxyCore/Sources/*.swift
-"${SWIFT[@]}" -I . -L . -lProxyCore -o fake-phone "$HERE/FakePhone/main.swift" "$ROOT/iOS/App/PeerLink.swift" "$ROOT/iOS/App/PeerTransport.swift"
-"${SWIFT[@]}" -o nothering-p2p-link "$ROOT"/Prototype/MacLink/*.swift "$ROOT/iOS/App/PeerTransport.swift"
+# What the iPhone app and the link tool share: the connection parameters and the multiplexer.
+SHARED=("$ROOT/iOS/App/PeerTransport.swift" "$ROOT/iOS/App/PeerMux.swift" "$ROOT/iOS/App/PeerMuxConnection.swift")
+"${SWIFT[@]}" -I . -L . -lProxyCore -o fake-phone "$HERE/FakePhone/main.swift" "$ROOT/iOS/App/PeerLink.swift" "${SHARED[@]}"
+"${SWIFT[@]}" -o nothering-p2p-link "$ROOT"/Prototype/MacLink/*.swift "${SHARED[@]}"
 "${SWIFT[@]}" -parse-as-library -o translation-checks "$HERE/TranslationChecks.swift" "$ROOT/Prototype/MacLink/DatagramTranslation.swift"
 "${SWIFT[@]}" -parse-as-library -o mux-checks "$HERE/MuxChecks.swift" "$ROOT/iOS/App/PeerMux.swift"
 

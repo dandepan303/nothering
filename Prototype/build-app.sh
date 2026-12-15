@@ -44,7 +44,7 @@ file -b "$PAYLOAD/sing-box" | grep -q "Mach-O 64-bit executable arm64" || { echo
 
 # The link tool and the switching scripts
 swiftc -O -swift-version 5 -target arm64-apple-macos14.0 -o "$PAYLOAD/nothering-p2p-link" \
-  "$HERE"/MacLink/*.swift "$ROOT/iOS/App/PeerTransport.swift"
+  "$HERE"/MacLink/*.swift "$ROOT/iOS/App/PeerTransport.swift" "$ROOT/iOS/App/PeerMux.swift" "$ROOT/iOS/App/PeerMuxConnection.swift"
 cp "$HERE/Helper/tun" "$HERE/Helper/helper.sh" "$HERE/Helper/config.json" "$HERE/Helper/no-quic.json" "$HERE/Helper/install.sh" "$HERE/Helper/uninstall.sh" "$PAYLOAD/"
 tr -d '[:space:]' < "$SECRET" > "$PAYLOAD/p2p-secret"
 chmod 755 "$PAYLOAD/tun" "$PAYLOAD/helper.sh" "$PAYLOAD/install.sh" "$PAYLOAD/uninstall.sh" "$PAYLOAD/sing-box" "$PAYLOAD/nothering-p2p-link"

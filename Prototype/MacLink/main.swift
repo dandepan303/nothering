@@ -7,12 +7,18 @@ import Network
 // the cable's own network interface when the iPhone is plugged in, and serves it on a local
 // port. Anything that speaks SOCKS5 to 127.0.0.1:<port> then goes out through the iPhone: TCP
 // (CONNECT) passed straight on, UDP (UDP ASSOCIATE) translated to the framing its proxy takes.
+// Each of those is a stream inside one of a few connections kept to the iPhone, or, with an
+// iPhone from before multiplexing, a connection of its own (see PhoneLinks).
 //
 //   nothering-p2p-link --secret-file PATH [--port 11081] [--state-file PATH] [--wireless-only]
+//                      [--no-multiplexing]
 //
-//   --state-file     write what the link is doing, as JSON, about once a second (for the menu bar
-//                    monitor, and for the helper, which goes by when the iPhone was last heard from)
-//   --wireless-only  keep off the cable's interface, to test the radio while plugged in
+//   --state-file       write what the link is doing, as JSON, about once a second (for the menu
+//                      bar monitor, and for the helper, which goes by when the iPhone was last
+//                      heard from)
+//   --wireless-only    keep off the cable's interface, to test the radio while plugged in
+//   --no-multiplexing  a connection for every session, as before multiplexing. The file
+//                      /Users/Shared/nothering-link.no-mux does the same for an installed link.
 
 func fail(_ message: String) -> Never {
   FileHandle.standardError.write(Data((message + "\n").utf8))
@@ -28,6 +34,7 @@ var port: UInt16 = 11081
 var secretFile: String?
 var stateFile: String?
 var wirelessOnly = false
+var noMultiplexing = false
 var arguments = Array(CommandLine.arguments.dropFirst())
 while !arguments.isEmpty {
   let argument = arguments.removeFirst()
@@ -46,8 +53,10 @@ while !arguments.isEmpty {
     arguments.removeFirst()
   case "--wireless-only":
     wirelessOnly = true
+  case "--no-multiplexing":
+    noMultiplexing = true
   default:
-    fail("usage: nothering-p2p-link --secret-file PATH [--port 11081] [--state-file PATH] [--wireless-only]")
+    fail("usage: nothering-p2p-link --secret-file PATH [--port 11081] [--state-file PATH] [--wireless-only] [--no-multiplexing]")
   }
 }
 guard let secretFile, let raw = try? String(contentsOfFile: secretFile, encoding: .utf8) else {
@@ -68,6 +77,15 @@ func readVia() -> String {
 let via = wirelessOnly ? "wireless" : readVia()
 if via != "auto" { log("reaching the iPhone by \(via) only") }
 
+// A way back to a connection for every session, should sharing them ever be what is wrong: the
+// file is there or it isn't.
+let noMuxFile = "/Users/Shared/nothering-link.no-mux"
+func readMultiplexes() -> Bool {
+  !noMultiplexing && !FileManager.default.fileExists(atPath: noMuxFile)
+}
+let multiplexes = readMultiplexes()
+if !multiplexes { log("not multiplexing: a connection for every session") }
+
 let queue = DispatchQueue(label: "nothering.p2p.link")
 PeerTransport.onFailure = { log($0) }
 
@@ -79,7 +97,7 @@ var lastSeen = Date.distantPast
 let grace: TimeInterval = 20
 
 var pipes: [ObjectIdentifier: ClientSession] = [:]
-/// What carried the most recent connection, and when: the link has no carrier until it's used.
+/// What carried the most recent session, and when: the link has no carrier until it's used.
 var carrier: PeerTransport.Carrier?
 var carrierSeen = Date.distantPast
 /// When the iPhone was last heard from: it answered a greeting, or sent something.
@@ -134,6 +152,12 @@ func connectToPhone() -> NWConnection? {
 
 // The iPhone's proxy says on its event stream when it is stopped or its app is closed.
 var phoneStopped = false
+let links = PhoneLinks(queue: queue, offersMultiplexing: multiplexes, connect: connectToPhone)
+links.log = { log($0) }
+// Whatever arrives on a connection that is shared says the iPhone is there, whoever it is for.
+links.onHeard = {
+  if !phoneStopped { lastAnswered = Date() }
+}
 let watch = PhoneWatch(queue: queue, connect: connectToPhone, onEvent: { event in
   log(event == .stopped ? "the proxy was stopped on the iPhone" : "Nothering was closed on the iPhone")
   // What it sent before no longer says it is there.
@@ -148,7 +172,7 @@ listener.newConnectionHandler = { client in
   }
   lastClient = Date()
   var id: ObjectIdentifier?
-  let pipe = ClientSession(client: client, makePeer: connectToPhone, queue: queue) {
+  let pipe = ClientSession(client: client, links: links, queue: queue) {
     if let id { pipes[id] = nil }
   }
   id = ObjectIdentifier(pipe)
@@ -195,6 +219,10 @@ viaTimer.setEventHandler {
     log("the connect-via setting changed: restarting")
     exit(0)
   }
+  if readMultiplexes() != multiplexes {
+    log("the multiplexing setting changed: restarting")
+    exit(0)
+  }
 }
 viaTimer.resume()
 
@@ -227,6 +255,11 @@ if let stateFile {
       "active": pipes.count,
       "pending": pipes.values.filter(\.isPending).count,
       "connections": connections,
+      // Whether sessions share connections to the iPhone, how many of those are open, and how
+      // many streams they carry. With an iPhone from before multiplexing: false, 0 and 0.
+      "multiplexed": links.isMultiplexing,
+      "links": links.connectionCount,
+      "streams": links.streamCount,
       "up": bytesUp,
       "down": bytesDown,
     ]
