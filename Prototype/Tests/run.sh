@@ -25,8 +25,10 @@ echo "building…"
 "${SWIFT[@]}" -I . -L . -lProxyCore -o fake-phone "$HERE/FakePhone/main.swift" "$ROOT/iOS/App/PeerLink.swift" "$ROOT/iOS/App/PeerTransport.swift"
 "${SWIFT[@]}" -o nothering-p2p-link "$ROOT"/Prototype/MacLink/*.swift "$ROOT/iOS/App/PeerTransport.swift"
 "${SWIFT[@]}" -parse-as-library -o translation-checks "$HERE/TranslationChecks.swift" "$ROOT/Prototype/MacLink/DatagramTranslation.swift"
+"${SWIFT[@]}" -parse-as-library -o mux-checks "$HERE/MuxChecks.swift" "$ROOT/iOS/App/PeerMux.swift"
 
 ./translation-checks
+./mux-checks
 "$HERE/helper_test.sh"
 
 openssl rand -hex 32 > secret
