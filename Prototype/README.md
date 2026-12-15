@@ -134,8 +134,10 @@ the one that replaces the iPhone's app:
    connection for every session. The panel says "Still on the key from before pairing".
 2. **Pair iPhone…** on the Mac, and leave the code on the screen. The new key goes above the old
    secret in the key file, and the old secret stays: an iPhone that advertises no pairing is one
-   on the old build, and the link goes on using the old secret with it. So this step can be done
-   early, and doesn't cut anything off.
+   on the old build, and the link goes on using the old secret with it. The link reads the key
+   file again when `pair.sh` tells it to, without restarting, so nothing that is open is cut.
+   This step can be done early. (It is refused until step 1 is done: a link from before pairing
+   would take the whole key file for one secret.)
 3. **Update the iPhone's app.** This is the one gap: the new app has no key until it has scanned
    the code, and the Mac has no internet through the iPhone meanwhile. Nothing in step 4 needs
    the internet.

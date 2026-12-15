@@ -393,7 +393,8 @@ final class Monitor: ObservableObject {
   /// Makes a new pairing, hands its key to the helper (which asks for a password), and shows
   /// the code for the iPhone to scan.
   func pair() {
-    guard !isPairing, !isSettingUp else { return }
+    // Only with this app's own helper: one from before pairing would misread the key file.
+    guard !isPairing, !isSettingUp, setup == .current else { return }
     isPairing = true
     Task.detached {
       let pairing = Helper.pair()
@@ -825,9 +826,11 @@ struct Panel: View {
         Text("Nothering Link \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
         Divider()
         Button("Show Log") { NSWorkspace.shared.open(URL(fileURLWithPath: Monitor.logFile)) }
-        if monitor.setup != .missing {
+        if monitor.setup == .current {
           // Also for a Mac that is paired already: with a new iPhone, or to replace a key.
           Button("Pair iPhone…") { monitor.pair() }
+        }
+        if monitor.setup != .missing {
           Button("Remove Helper…") { monitor.runHelper(remove: true) }
         }
         Link("Nothering on GitHub", destination: URL(string: "https://github.com/devxoul/nothering")!)

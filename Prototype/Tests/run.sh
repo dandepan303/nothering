@@ -52,7 +52,7 @@ rm -f pairing-sheet.png pairing-sheet-code
 # Paired as the apps are: the Mac's side makes a key and writes it to its key file, and the
 # stand-in reads the code the Mac would show. A Mac that was set up before pairing also still
 # holds the secret from then, below the pairing, as Pair iPhone… leaves it.
-rm -f pairing-code key key-with-old old-secret
+rm -f pairing-code key key-with-old old-secret keys-in-use
 PAIRING="$(./pairing-checks --pair pairing-code key)"
 openssl rand -hex 32 > old-secret
 cat key old-secret > key-with-old
@@ -108,11 +108,20 @@ round old-iphone "--old-secret-file old-secret --no-multiplexing" key-with-old "
 # A paired Mac told not to multiplex, which the iPhone serves as it serves a Mac from before it.
 round no-multiplexing "--pairing-file pairing-code" key "--no-multiplexing" "$PAIRING" || FAILED=1
 
-# The iPhone's app is updated and paired while the link keeps running: the link has to move from
-# the old secret to the pairing, and to multiplexing, by itself.
-echo "-- the iPhone changes from the old build to the paired one"
+# A Mac from before pairing is paired, and then the iPhone's app is updated and paired, all while
+# the link keeps running: the link has to take the new key without dropping anything, go on
+# with the old secret while the iPhone is on the old build, and then move to the pairing, and
+# to multiplexing, by itself.
+echo "-- a Mac and an iPhone from before pairing are paired, the Mac first"
+cp old-secret keys-in-use
 start_phone before "--old-secret-file" old-secret "--no-multiplexing"
-start_link transition key-with-old
+start_link transition keys-in-use
+python3 "$HERE/brief_check.py" "$LINK_PORT" "$OUT/state.json" old 0 || FAILED=1
+# What pair.sh does: the pairing goes above the old secret, and the link is told.
+cat key old-secret > keys-in-use
+kill -HUP "$LINK"
+sleep 1
+grep -q "the key file changed. keys: $PAIRING, then old" link-transition.log || { echo "FAILED  the link reads its key file again when told"; FAILED=1; }
 python3 "$HERE/brief_check.py" "$LINK_PORT" "$OUT/state.json" old 0 || FAILED=1
 stop PHONE
 start_phone after "--pairing-file" pairing-code
@@ -121,6 +130,8 @@ python3 "$HERE/brief_check.py" "$LINK_PORT" "$OUT/state.json" "$PAIRING" 1 || FA
 stop PHONE
 start_phone back "--old-secret-file" old-secret "--no-multiplexing"
 python3 "$HERE/brief_check.py" "$LINK_PORT" "$OUT/state.json" old 0 || FAILED=1
+kill -0 "$LINK" 2>/dev/null || { echo "FAILED  the link ran through all of it"; FAILED=1; }
 stop PHONE; stop LINK
+rm -f keys-in-use
 
 [ "$FAILED" -eq 0 ] && echo "all rounds: ok" || { echo "some checks FAILED"; exit 1; }

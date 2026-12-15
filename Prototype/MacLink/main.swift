@@ -63,11 +63,15 @@ while !arguments.isEmpty {
     fail("usage: nothering-p2p-link --secret-file PATH [--port 11081] [--state-file PATH] [--wireless-only] [--no-multiplexing]")
   }
 }
-guard let secretFile, let raw = try? String(contentsOfFile: secretFile, encoding: .utf8) else {
-  fail("can't read the key file")
+guard let secretFile else { fail("--secret-file is needed: the key file") }
+/// The keys in the key file, in its order. Nil when it can't be read or holds none.
+func readKeys() -> [PeerTransport.Key]? {
+  guard let raw = try? String(contentsOfFile: secretFile, encoding: .utf8) else { return nil }
+  let (keys, unreadable) = PeerTransport.keys(inFile: raw)
+  if unreadable > 0 { log("\(unreadable) line(s) of the key file look like a pairing and aren't one: left out") }
+  return keys.isEmpty ? nil : keys
 }
-let (keys, unreadable) = PeerTransport.keys(inFile: raw)
-guard !keys.isEmpty else { fail("the key file holds no key: pair an iPhone from Nothering Link") }
+guard var keys = readKeys() else { fail("the key file can't be read, or holds no key: pair an iPhone from Nothering Link") }
 PeerTransport.raiseFileLimit()
 // The tests look for a service of their own, so they never meet a real iPhone (nor the real link them).
 let serviceType = ProcessInfo.processInfo.environment["NOTHERING_P2P_SERVICE"] ?? PeerTransport.serviceType
@@ -82,7 +86,6 @@ let via = wirelessOnly ? "wireless" : readVia()
 if via != "auto" { log("reaching the iPhone by \(via) only") }
 // Keys are named by their pairing's ID, which is no secret: it is sent in the clear.
 log("keys: \(keys.map(\.label).joined(separator: ", then "))")
-if unreadable > 0 { log("\(unreadable) line(s) of the key file look like a pairing and aren't one: left out") }
 
 // A way back to a connection for every session, should sharing them ever be what is wrong: the
 // file is there or it isn't.
@@ -128,7 +131,8 @@ let browseParameters = NWParameters()
 browseParameters.includePeerToPeer = via != "cable" // cable only: leave the peer-to-peer radio alone
 // With each iPhone comes what it advertises: the IDs of the pairings it holds.
 let browser = NWBrowser(for: .bonjourWithTXTRecord(type: serviceType, domain: nil), using: browseParameters)
-browser.browseResultsChangedHandler = { results, _ in
+/// Takes stock of the iPhones in sight: which are this Mac's, and which key each takes.
+func sight(_ results: Set<NWBrowser.Result>) {
   var found: [Phone] = []
   var unpaired = 0
   for result in results {
@@ -150,6 +154,7 @@ browser.browseResultsChangedHandler = { results, _ in
     lastSeen = Date() // the grace period starts when it vanishes
   }
 }
+browser.browseResultsChangedHandler = { results, _ in sight(results) }
 browser.stateUpdateHandler = { state in
   if case .failed(let error) = state {
     log("browsing failed: \(error)")
@@ -231,6 +236,23 @@ do {
 } catch {
   fail("can't listen on 127.0.0.1:\(port): \(error)")
 }
+
+// A hangup signal says the key file changed (pair.sh sends it): the keys are read again, and the
+// iPhones in sight looked at again with them. Nothing that is open is touched, so pairing a Mac
+// doesn't cut what it is doing. A connection made with a key that has gone from the file lives
+// until it closes.
+signal(SIGHUP, SIG_IGN)
+let keysChanged = DispatchSource.makeSignalSource(signal: SIGHUP, queue: queue)
+keysChanged.setEventHandler {
+  guard let read = readKeys() else { return log("the key file changed and can't be read, or holds no key: keeping the keys as they were") }
+  keys = read
+  log("the key file changed. keys: \(keys.map(\.label).joined(separator: ", then "))")
+  // What was remembered of the iPhone names keys by their place in the old list.
+  lastPhone = nil
+  phones = []
+  sight(browser.browseResults)
+}
+keysChanged.resume()
 
 // The setting changed: start over with it. The helper starts the link again within seconds.
 let viaTimer = DispatchSource.makeTimerSource(queue: queue)

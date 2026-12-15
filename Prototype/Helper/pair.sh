@@ -12,6 +12,7 @@
 # the pairing, so an iPhone still on the old build goes on working until it is updated and has
 # scanned the code. The helper drops it once the iPhone has answered to the pairing.
 
+HERE="$(cd "$(dirname "$0")" && pwd)"
 DEST="/usr/local/libexec/nothering-tun"
 KEYS="$DEST/p2p-secret"
 LOG="/var/log/nothering-tun.log"
@@ -19,6 +20,9 @@ SRC="${1:-}"
 
 [ "$(id -u)" -eq 0 ] || { echo "pair.sh has to run as root: use Pair iPhone… in Nothering Link."; exit 1; }
 [ -d "$DEST" ] || { echo "the helper isn't set up yet: choose Set Up first."; exit 1; }
+# A link from before pairing takes the whole key file for one secret: with a pairing above its
+# secret it would reach nothing. So the helper has to be this app's own before it is given one.
+cmp -s "$HERE/VERSION" "$DEST/VERSION" || { echo "the helper is from another version of Nothering Link: choose Update Helper… first."; exit 1; }
 [ -n "$SRC" ] && [ -f "$SRC" ] || { echo "no pairing to install"; exit 1; }
 
 IFS= read -r code < "$SRC"
@@ -37,8 +41,8 @@ chown root:wheel "$KEYS.new"
 chmod 600 "$KEYS.new"
 mv -f "$KEYS.new" "$KEYS" || { rm -f "$KEYS.new"; echo "can't put the key in place"; exit 1; }
 
-# The link reads its keys when it starts: the helper starts it again within seconds.
-pkill -f "^$DEST/nothering-p2p-link --secret-file" 2>/dev/null
+# The link reads its keys again when told to, and goes on with what it is doing.
+pkill -HUP -f "^$DEST/nothering-p2p-link --secret-file" 2>/dev/null
 # The ID names the key in the clear on the air; it is no secret.
 echo "[$(date '+%F %T')] paired: key $id" >> "$LOG"
 echo "paired"

@@ -26,8 +26,8 @@ DEST="$T/dest"
 KEYS="$DEST/p2p-secret"
 OLD="00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
-# pair.sh, as root would run it.
-sed -e "s#^DEST=.*#DEST=\"$DEST\"#" -e "s#^LOG=.*#LOG=\"$T/log\"#" -e '/id -u/d' -e '/^chown /d' -e 's/^pkill .*/:/' "$HELPER/pair.sh" > "$T/pair.sh"
+# pair.sh, as root would run it. Its signal to the link goes to a file instead.
+sed -e "s#^DEST=.*#DEST=\"$DEST\"#" -e "s#^LOG=.*#LOG=\"$T/log\"#" -e '/id -u/d' -e '/^chown /d' -e "s#^pkill .*#echo told >> \"$T/signals\"#" "$HELPER/pair.sh" > "$T/pair.sh"
 pair() { bash "$T/pair.sh" "$@"; }
 
 first="$("$CHECKS" --pair "$T/code1" "$T/unused")"
@@ -36,13 +36,23 @@ second="$("$CHECKS" --pair "$T/code2" "$T/unused")"
 check "pairing before the helper is set up is refused" bash -c "! bash '$T/pair.sh' '$T/code1'"
 check "and leaves nothing behind" test ! -e "$DEST"
 
+# A helper from before pairing (or any other than this app's own) would misread the key file.
 mkdir -p "$DEST"
+echo "this app's" > "$T/VERSION"
+echo "another" > "$DEST/VERSION"
+printf '%s' "$OLD" > "$KEYS"
+check "pairing with a helper from another version of the app is refused" bash -c "! bash '$T/pair.sh' '$T/code1'"
+check "and leaves its key as it was" is "$(cat "$KEYS")" "$OLD"
+rm -f "$KEYS"
+cp "$T/VERSION" "$DEST/VERSION"
+
 out="$(pair "$T/code1")"
 check "a pairing is installed" is "$out" "paired"
 check "the key file then holds the pairing's code, and only it" diff "$T/code1" <(tr -d '\n' < "$KEYS")
 check "the link reads it as that pairing's key" is "$("$CHECKS" --keys "$KEYS")" "$first"
 check "the key file is readable by its owner only" is "$(mode "$KEYS")" 600
 check "the log names the pairing by its ID" grep -q "paired: key $first" "$T/log"
+check "the link is told to read its keys again" is "$(wc -l < "$T/signals" | tr -d ' ')" 1
 key="$(cut -d: -f4 "$T/code1")"
 check "and nothing printed or logged holds the key" bash -c "! grep -qF '$key' '$T/log' && ! printf '%s' '$out' | grep -qF '$key'"
 
@@ -68,6 +78,7 @@ check "an empty file is refused" bad ""
 check "a missing file is refused" bash -c "! bash '$T/pair.sh' '$T/nothing-here'"
 check "no file given is refused" bash -c "! bash '$T/pair.sh'"
 check "and none of that changed the key file" is "$(cat "$KEYS")" "$before"
+check "or told the link anything" is "$(wc -l < "$T/signals" | tr -d ' ')" 3
 check "or ran anything" test ! -e "$T/owned"
 check "or left a half-written file" test ! -e "$KEYS.new"
 
