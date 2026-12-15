@@ -175,6 +175,9 @@ struct LinkState {
   var carrier = ""
   var up: UInt64 = 0
   var down: UInt64 = 0
+  /// Whether sessions share a few connections to the iPhone, and how many of those are open.
+  var multiplexed = false
+  var links = 0
 }
 
 enum Status: Equatable {
@@ -399,6 +402,8 @@ final class Monitor: ObservableObject {
     state.carrier = json["carrier"] as? String ?? ""
     state.up = (json["up"] as? NSNumber)?.uint64Value ?? 0
     state.down = (json["down"] as? NSNumber)?.uint64Value ?? 0
+    state.multiplexed = json["multiplexed"] as? Bool ?? false
+    state.links = json["links"] as? Int ?? 0
     return state
   }
 
@@ -612,6 +617,7 @@ struct Panel: View {
       row("Mac's internet", monitor.networkText)
       if monitor.status.isUsingPhone {
         row("Speed", "↓ \(bytes(monitor.rateDown))/s  ↑ \(bytes(monitor.rateUp))/s")
+        row("Connections", monitor.link.multiplexed ? "Shared (\(monitor.link.links) open)" : "One for each")
       }
     }
   }

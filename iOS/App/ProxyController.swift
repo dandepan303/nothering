@@ -224,9 +224,11 @@ final class ProxyController {
 
   /// Counts only connections opened since the last refresh, not open ones: a Mac that vanished without
   /// a FIN leaves its event stream open forever, while a live Mac opens a probe every 10 seconds.
+  /// On a multiplexed peer connection, which stays open, each stream counts as a connection does.
   private func refreshMacLinks(previous: ProxyServer.Stats, now: ContinuousClock.Instant) {
-    // A peer connection carried by the cable counts as USB here; one carried by the radio is in
-    // none of the proxy's own links, so the peer link says when it last had one.
+    // A peer connection carried by the cable, or a stream inside one, counts as USB here; one
+    // carried by the radio is in none of the proxy's own links, so the peer link says when it
+    // last had one.
     if stats.totalUSBConnections > previous.totalUSBConnections {
       linkSeenAt[.usb] = now
     }

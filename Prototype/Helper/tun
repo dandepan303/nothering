@@ -73,6 +73,12 @@ status() {
     echo "Helper: not running"
   fi
   if answers; then echo "iPhone: answering ($(link_name))"; else echo "iPhone: not answering"; fi
+  # Whether sessions share connections to the iPhone (both ends have to be new enough), known
+  # once something has gone through.
+  case "$(plutil -extract multiplexed raw -o - "$STATE" 2>/dev/null)" in
+    true) echo "Link: multiplexed ($(plutil -extract links raw -o - "$STATE" 2>/dev/null) connections, $(plutil -extract streams raw -o - "$STATE" 2>/dev/null) streams)" ;;
+    false) echo "Link: a connection for every session" ;;
+  esac
   echo -n "Traffic comes out at: "
   curl -s --max-time 8 https://ipinfo.io/org || echo "(no connection)"
   echo
