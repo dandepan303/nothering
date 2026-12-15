@@ -10,6 +10,8 @@ struct ContentView: View {
   @AppStorage(FocusSound.storageKey) private var focusSound = FocusSound.off
   @AppStorage(ProxyController.keepsRunningWithoutMacKey) private var keepsRunningWithoutMac = false
   @State private var showingFocusGuide = false
+  @State private var showingPairing = false
+  @State private var confirmingForget = false
 
   private var notifiesOnTerminationBinding: Binding<Bool> {
     Binding(
@@ -73,6 +75,33 @@ struct ContentView: View {
         }
 
         Section {
+          if let pairing = controller.pairings.first {
+            LabeledContent("Paired with", value: pairing.name.isEmpty ? String(localized: "A Mac") : pairing.name)
+            Button("Pair Again…") { showingPairing = true }
+            Button("Forget This Mac", role: .destructive) { confirmingForget = true }
+              .confirmationDialog("Forget this Mac?", isPresented: $confirmingForget, titleVisibility: .visible) {
+                Button("Forget This Mac", role: .destructive) { controller.forget(pairing) }
+              } message: {
+                Text("It can no longer reach this iPhone without a cable until you pair it again.")
+              }
+          } else {
+            Button {
+              showingPairing = true
+            } label: {
+              Label("Pair with a Mac", systemImage: "qrcode.viewfinder")
+            }
+          }
+        } header: {
+          Text("Without a cable")
+        } footer: {
+          if controller.pairings.isEmpty {
+            Text("To reach this iPhone over peer-to-peer Wi-Fi, with no cable and no hotspot, your Mac needs a key. On the Mac, open Nothering Link and choose Pair iPhone…, then scan the code it shows.")
+          } else {
+            Text("Your Mac reaches this iPhone over peer-to-peer Wi-Fi with the key from its pairing code. The key is kept in this iPhone's Keychain and nowhere else.")
+          }
+        }
+
+        Section {
           LabeledContent("SOCKS5 port", value: "11080")
         } header: {
           Text("Connect from Mac")
@@ -126,6 +155,9 @@ struct ContentView: View {
         Button("OK", role: .cancel) {}
       } message: {
         Text("Do Not Disturb and other Focus modes silence this notification. To get it anyway, open Focus in Settings, choose a Focus, and tap Apps. Add Nothering under Allow Notifications From, or remove it if the Focus uses Silence Notifications From.")
+      }
+      .sheet(isPresented: $showingPairing) {
+        PairingView(controller: controller)
       }
       .task {
         if CommandLine.arguments.contains("--autostart") || controller.shouldRestore, !controller.isRunning {
