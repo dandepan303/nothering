@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end checks for the Mac link tool, against the stand-in for the iPhone. Run by run.sh.
 
-  link_test.py LINK_PORT STATE_FILE PHONE_PID [BURST] [MODE]
+  link_test.py LINK_PORT STATE_FILE PHONE_PID [BURST] [MODE] [PHONE_STATUS_FILE]
 
 MODE says what the two ends are, and so what to expect of them:
 
@@ -17,6 +17,8 @@ LINK, STATE, PHONE_PID = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 BURST = int(sys.argv[4]) if len(sys.argv) > 4 else 100
 MODE = sys.argv[5] if len(sys.argv) > 5 else "multiplexed"
 MULTIPLEXED = MODE == "multiplexed"
+# What the stand-in's side counts (see FakePhone): what the iPhone app goes by.
+PHONE_STATUS = sys.argv[6] if len(sys.argv) > 6 else None
 LOOPBACK = socket.inet_aton("127.0.0.1")
 failures = []
 figures = {}
@@ -37,17 +39,43 @@ def state():
         return json.load(f)
 
 
-async def until(condition, seconds):
-    """Waits for something the link writes to its state file about once a second."""
+def phone():
+    with open(PHONE_STATUS) as f:
+        return json.load(f)
+
+
+async def until(condition, seconds, read=state):
+    """Waits for something the link writes to its state file about once a second (or, with
+    `read=phone`, the stand-in to its own)."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
-            if condition(state()):
+            if condition(read()):
                 return True
         except (OSError, ValueError):
             pass
         await asyncio.sleep(0.2)
     return False
+
+
+async def presence(tcp_port):
+    """The iPhone's app takes a Mac for gone when nothing new came from it for 15 seconds, and
+    stops the proxy. It used to go by new connections; a multiplexed one stays open, so each
+    stream has to count as a connection did. The helper's check every 9 seconds is such a stream."""
+    await asyncio.wait_for(fetch(tcp_port, b"here"), 10)
+    await asyncio.sleep(2.5)
+    before = phone()
+    links = state()["links"]
+    reader, writer = await greet()  # what the helper's check does, and no more
+    writer.close()
+    # On this Mac the stand-in is reached over loopback, which it takes for the cable: a Mac on
+    # the cable counts as a USB client, one on the radio by when it was last heard from.
+    arrived = await until(lambda p: p["total"] == before["total"] + 1 and (p["usb"] == before["usb"] + 1 or 0 <= p["wirelessAgo"] < 2), 3, phone)
+    if MULTIPLEXED:
+        check(arrived and links >= 1 and state()["links"] == links,
+              f"presence: a greeting alone, on a connection that was already open, counts the Mac as there ({phone()})")
+    else:
+        check(arrived, f"presence: a greeting alone counts the Mac as there ({phone()})")
 
 
 async def greet():
@@ -348,6 +376,10 @@ async def main():
     for count in (150, 500, 1000) if MULTIPLEXED else (150,):
         await burst(echo_ports, count, f"burst of {count}", f"burst of {count}")
     check(await until(lambda s: s["active"] == 0 and s["streams"] == 0 and s["pending"] == 0, 10), "state: nothing is left open after the bursts")
+    if PHONE_STATUS:
+        # The link's own event stream is a session on the stand-in's side for as long as it is open.
+        check(await until(lambda p: p["active"] <= 1, 10, phone), f"state: nothing is left open on the iPhone's side either ({phone()})")
+        await presence(tcp_port)
     if MULTIPLEXED:
         check(1 < most["links"] <= 4, f"state: the bursts were spread over more than one connection, and no more than 4 ({most['links']})")
         check(most["streams"] > 100, f"state: hundreds of streams were open at once ({most['streams']})")

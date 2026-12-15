@@ -6,8 +6,11 @@ import ProxyCore
 // Mac. It advertises a service type of its own, so the real link never takes it for an iPhone.
 //
 //   fake-phone --secret-file PATH --service _nothering-tst._tcp [--port 21080] [--no-multiplexing]
+//              [--status-file PATH]
 //
 //   --no-multiplexing  answer as an iPhone from before multiplexing does: a session per connection
+//   --status-file      write what the app goes by, as JSON, a few times a second: the proxy's
+//                      counts, and how long ago a Mac last came in over the radio
 //
 //   SIGUSR1  stop the proxy as the app does when it's switched off, then exit
 //   SIGUSR2  restart the peer link, as when iOS takes the listener down: it comes back on a new port
@@ -21,6 +24,7 @@ func fail(_ message: String) -> Never {
 var port: UInt16 = 21080
 var secretFile: String?
 var service: String?
+var statusFile: String?
 var multiplexes = true
 var arguments = Array(CommandLine.arguments.dropFirst())
 while !arguments.isEmpty {
@@ -35,11 +39,12 @@ while !arguments.isEmpty {
   case "--port": port = UInt16(value) ?? port
   case "--secret-file": secretFile = value
   case "--service": service = value
+  case "--status-file": statusFile = value
   default: fail("unknown argument \(name)")
   }
 }
 guard let secretFile, let raw = try? String(contentsOfFile: secretFile, encoding: .utf8), let service else {
-  fail("usage: fake-phone --secret-file PATH --service TYPE [--port 21080] [--no-multiplexing]")
+  fail("usage: fake-phone --secret-file PATH --service TYPE [--port 21080] [--no-multiplexing] [--status-file PATH]")
 }
 guard service != PeerTransport.serviceType else { fail("not the real service type: the real link would connect here") }
 let secret = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -74,6 +79,27 @@ restart.resume()
 let drop = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .main)
 drop.setEventHandler { link.dropConnections() }
 drop.resume()
+
+// What `ProxyController` reads every second to decide whether a Mac is there.
+var statusTimer: DispatchSourceTimer?
+if let statusFile {
+  let timer = DispatchSource.makeTimerSource(queue: .main)
+  statusTimer = timer
+  timer.schedule(deadline: .now(), repeating: 0.25)
+  timer.setEventHandler {
+    let stats = server.currentStats()
+    let wireless = link.lastWirelessConnection().map { (ContinuousClock.now - $0) / .seconds(1) }
+    let status: [String: Any] = [
+      "active": stats.activeConnections,
+      "total": stats.totalConnections,
+      "usb": stats.totalUSBConnections,
+      "wirelessAgo": wireless ?? -1,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: status, options: [.sortedKeys]) else { return }
+    try? data.write(to: URL(fileURLWithPath: statusFile), options: .atomic)
+  }
+  timer.resume()
+}
 
 Task {
   do {

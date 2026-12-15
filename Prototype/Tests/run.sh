@@ -43,9 +43,9 @@ trap 'kill $PHONE $LINK 2>/dev/null || true' EXIT
 # One round of the checks: a stand-in iPhone and a link, each started with the flags given.
 round() {
   local mode="$1" phone_flags="$2" link_flags="$3"
-  rm -f state.json
+  rm -f state.json phone.json
   # shellcheck disable=SC2086
-  DYLD_LIBRARY_PATH=. ./fake-phone --secret-file secret --service "$SERVICE" --port "$PROXY_PORT" $phone_flags > "phone-$mode.log" 2>&1 &
+  DYLD_LIBRARY_PATH=. ./fake-phone --secret-file secret --service "$SERVICE" --port "$PROXY_PORT" --status-file "$OUT/phone.json" $phone_flags > "phone-$mode.log" 2>&1 &
   PHONE=$!
   for _ in $(seq 1 50); do grep -q ready "phone-$mode.log" 2>/dev/null && break; sleep 0.1; done
   grep -q ready "phone-$mode.log" || { echo "the stand-in iPhone didn't start:"; cat "phone-$mode.log"; exit 1; }
@@ -54,7 +54,7 @@ round() {
   LINK=$!
   for _ in $(seq 1 50); do [ -s state.json ] && break; sleep 0.1; done
   local failed=0
-  python3 "$HERE/link_test.py" "$LINK_PORT" "$OUT/state.json" "$PHONE" "$BURST" "$mode" || failed=1
+  python3 "$HERE/link_test.py" "$LINK_PORT" "$OUT/state.json" "$PHONE" "$BURST" "$mode" "$OUT/phone.json" || failed=1
   kill $PHONE $LINK 2>/dev/null || true
   wait $PHONE $LINK 2>/dev/null || true
   PHONE=""; LINK=""
