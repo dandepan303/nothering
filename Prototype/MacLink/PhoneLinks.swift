@@ -14,6 +14,11 @@ extension PeerMuxStream: ByteStream {}
 /// An iPhone from before multiplexing answers the greeting as it always did, and each session
 /// gets a connection of its own, as before. Which of the two it is shows with every answer, so
 /// an iPhone that is updated, or put back, is followed without anything being restarted.
+///
+/// The same goes for the key. A Mac that was set up before pairing holds two: its pairing's,
+/// and the secret an iPhone on the build from before pairing still expects. Which one an iPhone
+/// takes is known from what it advertises (see `PeerTransport.candidates`), and a connection is
+/// made with that one; when connections don't come up, the other gets its turn.
 final class PhoneLinks {
   /// A session's way to the iPhone.
   struct Way {
@@ -76,9 +81,9 @@ final class PhoneLinks {
   /// Once the least loaded connection carries this many streams, another is opened beside it:
   /// streams on one connection wait for each other's lost packets.
   static let crowd = 8
-  /// A connection with no stream on it for this long is closed (30 seconds, unless a test says
+  /// A connection with no stream on it for this long is closed (10 seconds, unless a test says
   /// otherwise). The radio stays busy while a connection is open, so an unused link holds none,
-  /// as before.
+  /// as before. While the link is in use, the event stream is what keeps one connection open.
   private let idleTimeout: TimeInterval
   /// How long the iPhone gets to answer a new connection's greeting.
   static let answerTimeout: TimeInterval = 10
@@ -87,7 +92,10 @@ final class PhoneLinks {
   static let settleTime: TimeInterval = 30
 
   private let queue: DispatchQueue
-  private let connect: () -> NWConnection?
+  private let connect: (Int) -> (connection: NWConnection, key: String)?
+  /// How many connections in a row didn't come up. A refused key shows as just that, so the
+  /// count is what gives the iPhone's other keys their turn.
+  private var missed = 0
   private let offersMultiplexing: Bool
   private var mode = Mode.unknown
   private var links: [Link] = []
@@ -100,6 +108,8 @@ final class PhoneLinks {
   /// Called with what is worth a line in the log.
   var log: ((String) -> Void)?
 
+  /// The key the iPhone last answered to, by what it is called. Nil until it has answered.
+  private(set) var answeredKey: String?
   /// Whether sessions are streams inside shared connections.
   var isMultiplexing: Bool { mode == .multiplexed }
   /// How many multiplexed connections are open.
@@ -107,9 +117,11 @@ final class PhoneLinks {
   /// How many streams are open inside them.
   var streamCount: Int { links.reduce(0) { $0 + $1.load } }
 
-  /// `connect` makes a connection to the iPhone, not yet started, or nil while it isn't in sight.
+  /// `connect` makes a connection to the iPhone, not yet started, and says what the key it uses
+  /// is called; nil while no iPhone of this Mac's is in sight. It is told how many connections
+  /// in a row didn't come up, to choose another key by.
   /// Without `offersMultiplexing` the greeting is the one from before multiplexing.
-  init(queue: DispatchQueue, offersMultiplexing: Bool = true, idleTimeout: TimeInterval = 30, connect: @escaping () -> NWConnection?) {
+  init(queue: DispatchQueue, offersMultiplexing: Bool = true, idleTimeout: TimeInterval = 10, connect: @escaping (Int) -> (connection: NWConnection, key: String)?) {
     self.queue = queue
     self.offersMultiplexing = offersMultiplexing
     self.idleTimeout = idleTimeout
@@ -135,14 +147,18 @@ final class PhoneLinks {
   /// A session's greeting went unanswered on a stream for as long as it waits. The iPhone's
   /// proxy answers a greeting at once, so if nothing at all came over that connection meanwhile,
   /// the connection is what is wrong: an iPhone that went out of range leaves it open until TCP
-  /// gives up, which takes far longer. It is dropped, and the next session makes a new one, as
-  /// every session did before connections were shared.
+  /// gives up, which takes far longer. It is dropped, and with it every other connection that
+  /// has been as quiet, since they all go the same way to the same iPhone: otherwise the next
+  /// sessions would find them out one at a time, 10 seconds each. The next session makes a new
+  /// connection, as every session did before connections were shared.
   func unanswered(on connection: NWConnection) {
-    guard let link = links.first(where: { $0.connection.connection === connection }),
-          Date().timeIntervalSince(link.heard) >= Self.answerTimeout - 1
-    else { return }
-    log?("nothing from the iPhone on \(connection.endpoint) for \(Int(Date().timeIntervalSince(link.heard))) seconds: dropping it")
-    link.connection.close()
+    let quiet = { (link: Link) in Date().timeIntervalSince(link.heard) >= Self.answerTimeout - 1 }
+    guard let link = links.first(where: { $0.connection.connection === connection }), quiet(link) else { return }
+    let silent = links.filter(quiet)
+    log?("nothing from the iPhone for \(Int(Date().timeIntervalSince(link.heard))) seconds, and a session unanswered: dropping \(silent.count) connection(s)")
+    for link in silent {
+      link.connection.close()
+    }
   }
 
   // MARK: Streams
@@ -225,16 +241,18 @@ final class PhoneLinks {
   // MARK: Connections
 
   private func attempt() {
-    guard let connection = connect() else { return failed(nil) }
+    guard let (connection, key) = connect(missed) else { return failed(nil) }
     let id = ObjectIdentifier(connection)
     attempts[id] = connection
     connection.stateUpdateHandler = { [weak self] state in
       guard let self, attempts[id] != nil else { return }
       switch state {
       case .ready:
-        greet(connection)
+        missed = 0
+        greet(connection, key: key)
       case .failed(let error):
         PeerTransport.onFailure?("\(connection.endpoint) failed: \(error)")
+        missed += 1
         failed(connection)
       case .waiting(let error):
         PeerTransport.onFailure?("\(connection.endpoint) waiting: \(error)")
@@ -249,16 +267,21 @@ final class PhoneLinks {
       betterPath(than: connection)
     }
     connection.start(queue: queue)
-    // An iPhone that went out of range leaves the connection waiting forever.
+    // An iPhone that went out of range leaves the connection waiting forever, and so does one
+    // that refuses the key.
     queue.asyncAfter(deadline: .now() + Self.answerTimeout) { [weak self] in
       guard let self, attempts[id] != nil else { return }
+      if connection.state != .ready {
+        missed += 1
+        log?("no connection to the iPhone with key \(key) in \(Int(Self.answerTimeout)) seconds")
+      }
       failed(connection)
     }
   }
 
   /// The greeting offers "no authentication", which every iPhone answers with, and multiplexing,
   /// which one that can do it answers with instead.
-  private func greet(_ connection: NWConnection) {
+  private func greet(_ connection: NWConnection, key: String) {
     let id = ObjectIdentifier(connection)
     let greeting: [UInt8] = offersMultiplexing ? [0x05, 0x02, 0x00, PeerTransport.multiplexMethod] : [0x05, 0x01, 0x00]
     connection.send(content: Data(greeting), completion: .contentProcessed { [weak self] error in
@@ -266,7 +289,12 @@ final class PhoneLinks {
       guard error == nil else { return failed(connection) }
       connection.receive(minimumIncompleteLength: 2, maximumLength: 2) { [weak self] data, _, _, _ in
         guard let self, attempts[id] != nil else { return }
-        switch data.map({ [UInt8]($0) }) {
+        let reply = data.map { [UInt8]($0) }
+        if reply == [0x05, PeerTransport.multiplexMethod] || reply == [0x05, 0x00] {
+          if answeredKey != key { log?("the iPhone answers to key \(key)") }
+          answeredKey = key
+        }
+        switch reply {
         case [0x05, PeerTransport.multiplexMethod] where offersMultiplexing:
           attempts[id] = nil
           multiplexed(connection)

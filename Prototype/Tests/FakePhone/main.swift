@@ -5,9 +5,12 @@ import ProxyCore
 // A stand-in for the iPhone app, for the tests: the same proxy and the same peer link, on this
 // Mac. It advertises a service type of its own, so the real link never takes it for an iPhone.
 //
-//   fake-phone --secret-file PATH --service _nothering-tst._tcp [--port 21080] [--no-multiplexing]
-//              [--status-file PATH]
+//   fake-phone --pairing-file PATH --service _nothering-tst._tcp [--port 21080]
+//              [--old-secret-file PATH] [--no-multiplexing] [--status-file PATH]
 //
+//   --pairing-file     the code of a pairing, as the app reads it off the Mac's screen
+//   --old-secret-file  stand in for an iPhone from before pairing instead, whose app had one
+//                      secret compiled in
 //   --no-multiplexing  answer as an iPhone from before multiplexing does: a session per connection
 //   --status-file      write what the app goes by, as JSON, a few times a second: the proxy's
 //                      counts, and how long ago a Mac last came in over the radio
@@ -22,7 +25,8 @@ func fail(_ message: String) -> Never {
 }
 
 var port: UInt16 = 21080
-var secretFile: String?
+var pairingFile: String?
+var oldSecretFile: String?
 var service: String?
 var statusFile: String?
 var multiplexes = true
@@ -37,17 +41,31 @@ while !arguments.isEmpty {
   let value = arguments.removeFirst()
   switch name {
   case "--port": port = UInt16(value) ?? port
-  case "--secret-file": secretFile = value
+  case "--pairing-file": pairingFile = value
+  case "--old-secret-file": oldSecretFile = value
   case "--service": service = value
   case "--status-file": statusFile = value
   default: fail("unknown argument \(name)")
   }
 }
-guard let secretFile, let raw = try? String(contentsOfFile: secretFile, encoding: .utf8), let service else {
-  fail("usage: fake-phone --secret-file PATH --service TYPE [--port 21080] [--no-multiplexing] [--status-file PATH]")
+guard let service, pairingFile != nil || oldSecretFile != nil else {
+  fail("usage: fake-phone --pairing-file PATH --service TYPE [--port 21080] [--old-secret-file PATH] [--no-multiplexing] [--status-file PATH]")
 }
 guard service != PeerTransport.serviceType else { fail("not the real service type: the real link would connect here") }
-let secret = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+var keys: [PeerTransport.Key] = []
+if let pairingFile {
+  // As the app does with what its camera read: the code becomes a pairing, and the pairing a key.
+  guard let code = try? String(contentsOfFile: pairingFile, encoding: .utf8) else { fail("can't read the pairing file") }
+  do {
+    keys.append(PeerTransport.Key(try PeerPairing(code: code)))
+  } catch {
+    fail("the pairing file doesn't hold a pairing code: \(error)")
+  }
+}
+if let oldSecretFile {
+  guard let raw = try? String(contentsOfFile: oldSecretFile, encoding: .utf8) else { fail("can't read the old secret file") }
+  keys.append(PeerTransport.Key(oldSecret: raw.trimmingCharacters(in: .whitespacesAndNewlines)))
+}
 
 PeerTransport.raiseFileLimit()
 // The proxy leaves by whatever network this Mac has, and takes its own clients from loopback only.
@@ -56,7 +74,7 @@ let server = ProxyServer(configuration: .init(
   requiredInterfaceType: nil,
   isInterfaceAllowed: { $0 == "lo0" }
 ))
-let link = PeerLink(secret: secret, serviceType: service, multiplexes: multiplexes)
+let link = PeerLink(serviceType: service, multiplexes: multiplexes)
 
 signal(SIGUSR1, SIG_IGN)
 signal(SIGUSR2, SIG_IGN)
@@ -73,7 +91,7 @@ stop.resume()
 let restart = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
 restart.setEventHandler {
   link.stop()
-  link.start(serving: server)
+  link.start(serving: server, keys: keys)
 }
 restart.resume()
 let drop = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .main)
@@ -107,7 +125,7 @@ Task {
   } catch {
     fail("the proxy didn't start: \(error.localizedDescription)")
   }
-  link.start(serving: server)
+  link.start(serving: server, keys: keys)
   print("ready")
   fflush(stdout)
 }

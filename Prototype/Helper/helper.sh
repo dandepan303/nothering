@@ -8,6 +8,7 @@
 DIR="$(cd "$(dirname "$0")" && pwd)"
 TUN="$DIR/tun"
 LINK="$DIR/nothering-p2p-link"
+# The key file: the pairing's code, and on a Mac set up before pairing, the secret from then.
 SECRET="$DIR/p2p-secret"
 PORT=11081
 PIDF="/var/run/nothering-tun.pid"
@@ -77,7 +78,8 @@ trim_log() {
 # command that merely mentions its path.
 link_running() { pgrep -f "^$LINK --secret-file" >/dev/null; }
 link_start() {
-  [ -x "$LINK" ] && [ -f "$SECRET" ] || return 1
+  # Without a key there is no iPhone to look for: the Mac hasn't been paired yet.
+  [ -x "$LINK" ] && [ -s "$SECRET" ] || return 1
   link_running && return 0
   "$LINK" --secret-file "$SECRET" --port "$PORT" --state-file "$STATE" >> "$LOG" 2>&1 </dev/null &
   disown 2>/dev/null
@@ -90,6 +92,21 @@ link_stop() {
   log "link: stopped"
 }
 
+# A Mac set up before pairing keeps the secret from then below its pairing, so that an iPhone
+# still on the old build goes on working. Once the iPhone has answered to the pairing it is on
+# the new build, which doesn't take the old secret any more, and the secret is dropped.
+forget_old_secret() {
+  local key
+  key=$(plutil -extract key raw -o - "$STATE" 2>/dev/null) || return 0
+  case "$key" in "" | old | *[!0-9a-f]*) return 0 ;; esac
+  grep -q "^nothering-pair:1:$key:" "$SECRET" 2>/dev/null || return 0
+  grep -Eqv '^(nothering-pair:.*)?$' "$SECRET" 2>/dev/null || return 0
+  (
+    umask 077
+    grep '^nothering-pair:' "$SECRET" > "$SECRET.new" && mv -f "$SECRET.new" "$SECRET"
+  ) && log "the iPhone answers to the pairing: the secret from before pairing is no longer kept"
+}
+
 log "started"
 link_stop
 ready=0     # polls in a row that the iPhone answered while the interface is off
@@ -99,6 +116,7 @@ polls=0
 while :; do
   polls=$((polls + 1))
   [ $((polls % 100)) -eq 0 ] && trim_log
+  forget_old_secret
   # Turned off (the menu bar switch, or tun auto off): don't use the iPhone, and stop looking for it.
   if [ -e "$PAUSE" ]; then
     if tun_running; then

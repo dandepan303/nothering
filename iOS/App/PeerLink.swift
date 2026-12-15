@@ -11,15 +11,13 @@ import ProxyCore
 /// `PeerTransport.multiplexMethod`). Its connection then stays open and carries many streams,
 /// each one a client of the proxy. A Mac that can't gets one session per connection, as before.
 final class PeerLink {
-  private let secret: String
   private let serviceType: String
   private let multiplexes: Bool
   private let lock = NSLock()
   private var listening: Listening?
 
   /// `multiplexes` is off only in tests, to stand in for an iPhone from before multiplexing.
-  init(secret: String, serviceType: String = PeerTransport.serviceType, multiplexes: Bool = true) {
-    self.secret = secret
+  init(serviceType: String = PeerTransport.serviceType, multiplexes: Bool = true) {
     self.serviceType = serviceType
     self.multiplexes = multiplexes
   }
@@ -31,14 +29,16 @@ final class PeerLink {
     lock.withLock { listening }?.lastWireless()
   }
 
-  func start(serving server: ProxyServer) {
-    let listening = Listening(secret: secret, serviceType: serviceType, multiplexes: multiplexes, server: server)
+  /// Listens for the Macs that hold one of `keys`: one for each Mac this iPhone is paired with.
+  /// With no key there is nobody to listen for, and nothing is advertised.
+  func start(serving server: ProxyServer, keys: [PeerTransport.Key]) {
+    let listening = keys.isEmpty ? nil : Listening(keys: keys, serviceType: serviceType, multiplexes: multiplexes, server: server)
     let previous = lock.withLock { () -> Listening? in
       defer { self.listening = listening }
       return self.listening
     }
     previous?.stop()
-    listening.start()
+    listening?.start()
   }
 
   /// Stops listening. Connections that are multiplexed close once the proxy has let go of their
@@ -65,7 +65,7 @@ private final class Listening {
   /// How long connections get to close by themselves after `stop`.
   private static let closingTimeout: TimeInterval = 1
 
-  private let secret: String
+  private let keys: [PeerTransport.Key]
   private let serviceType: String
   private let multiplexes: Bool
   private let server: ProxyServer
@@ -78,12 +78,16 @@ private final class Listening {
   private var arriving: [ObjectIdentifier: NWConnection] = [:]
   private var multiplexed: [ObjectIdentifier: PeerMuxConnection] = [:]
 
-  init(secret: String, serviceType: String, multiplexes: Bool, server: ProxyServer) {
-    self.secret = secret
+  init(keys: [PeerTransport.Key], serviceType: String, multiplexes: Bool, server: ProxyServer) {
+    self.keys = keys
     self.serviceType = serviceType
     self.multiplexes = multiplexes
     self.server = server
     queue = server.queue
+    // What goes wrong on a connection is worth a line in the iPhone's log.
+    PeerTransport.onFailure = { [logger] message in
+      logger.error("\(message, privacy: .public)")
+    }
   }
 
   func lastWireless() -> ContinuousClock.Instant? {
@@ -130,8 +134,9 @@ private final class Listening {
   private func listen() {
     guard running else { return }
     do {
-      let listener = try NWListener(using: PeerTransport.listenerParameters(secret: secret))
-      listener.service = NWListener.Service(type: serviceType)
+      let listener = try NWListener(using: PeerTransport.listenerParameters(keys: keys))
+      // With the service goes which pairings this iPhone holds, so a Mac knows it is meant.
+      listener.service = PeerTransport.advertisement(of: keys).map { NWListener.Service(type: serviceType, txtRecord: $0) } ?? NWListener.Service(type: serviceType)
       listener.newConnectionHandler = { [weak self] peer in self?.accept(peer) }
       listener.stateUpdateHandler = { [weak self] state in
         guard let self else { return }

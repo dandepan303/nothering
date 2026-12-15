@@ -47,6 +47,8 @@ let localNetworkUsage: [String: Plist.Value] = [
   "NSLocalNetworkUsageDescription": "Nothering accepts proxy connections from your Mac, over Personal Hotspot or peer-to-peer Wi-Fi.",
   // The peer-to-peer link (PeerLink) advertises this service.
   "NSBonjourServices": ["_nothering-p2p._tcp"],
+  // Pairing with a Mac is a scan of the code on its screen.
+  "NSCameraUsageDescription": "Nothering scans the code your Mac shows to pair with it.",
 ]
 
 // Sparkle reads the newest release's appcast.xml, attached to every GitHub Release by fastlane.
@@ -94,7 +96,9 @@ let project = Project(
         "UIBackgroundModes": ["audio"],
         "ITSAppUsesNonExemptEncryption": false,
       ]) { $1 }),
-      sources: ["iOS/App/**"],
+      // Builds from before pairing wrote the link's one secret to PeerSecret.swift. Nothing uses
+      // it any more, and a copy left in a checkout must not end up in an app.
+      sources: .sourceFilesList(globs: [.glob("iOS/App/**", excluding: ["iOS/App/PeerSecret.swift"])]),
       resources: .resources(appIcons + ["iOS/Resources/**"]),
       dependencies: [.target(name: "ProxyCore")],
       settings: .settings(base: appIcon)

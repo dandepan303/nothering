@@ -1,5 +1,6 @@
 #!/bin/bash
-# Removes the helper and everything it installed. The app runs this as root after asking for an
+# Removes the helper and everything it installed, the pairing with the iPhone included: after
+# this the Mac has to be paired again. The app runs this as root after asking for an
 # administrator password. Nothering Link.app itself and its settings are left alone.
 
 DEST="/usr/local/libexec/nothering-tun"

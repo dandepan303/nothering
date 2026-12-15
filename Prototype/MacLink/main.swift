@@ -13,6 +13,10 @@ import Network
 //   nothering-p2p-link --secret-file PATH [--port 11081] [--state-file PATH] [--wireless-only]
 //                      [--no-multiplexing]
 //
+//   --secret-file      the key file: the code of the pairing with the iPhone on a line of its
+//                      own (what Pair iPhone… in Nothering Link shows as a QR code), and below
+//                      it, on a Mac set up before pairing, the secret from then, which is used
+//                      for as long as the iPhone doesn't take the pairing
 //   --state-file       write what the link is doing, as JSON, about once a second (for the menu
 //                      bar monitor, and for the helper, which goes by when the iPhone was last
 //                      heard from)
@@ -60,10 +64,10 @@ while !arguments.isEmpty {
   }
 }
 guard let secretFile, let raw = try? String(contentsOfFile: secretFile, encoding: .utf8) else {
-  fail("can't read the secret file")
+  fail("can't read the key file")
 }
-let secret = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-guard !secret.isEmpty else { fail("the secret file is empty") }
+let (keys, unreadable) = PeerTransport.keys(inFile: raw)
+guard !keys.isEmpty else { fail("the key file holds no key: pair an iPhone from Nothering Link") }
 PeerTransport.raiseFileLimit()
 // The tests look for a service of their own, so they never meet a real iPhone (nor the real link them).
 let serviceType = ProcessInfo.processInfo.environment["NOTHERING_P2P_SERVICE"] ?? PeerTransport.serviceType
@@ -76,6 +80,9 @@ func readVia() -> String {
 }
 let via = wirelessOnly ? "wireless" : readVia()
 if via != "auto" { log("reaching the iPhone by \(via) only") }
+// Keys are named by their pairing's ID, which is no secret: it is sent in the clear.
+log("keys: \(keys.map(\.label).joined(separator: ", then "))")
+if unreadable > 0 { log("\(unreadable) line(s) of the key file look like a pairing and aren't one: left out") }
 
 // A way back to a connection for every session, should sharing them ever be what is wrong: the
 // file is there or it isn't.
@@ -89,10 +96,18 @@ if !multiplexes { log("not multiplexing: a connection for every session") }
 let queue = DispatchQueue(label: "nothering.p2p.link")
 PeerTransport.onFailure = { log($0) }
 
-var phones: [NWEndpoint] = []
+/// An iPhone in sight that this Mac has a key for, and which of its keys to try, likeliest first.
+struct Phone {
+  let endpoint: NWEndpoint
+  let keys: [Int]
+}
+
+var phones: [Phone] = []
+/// iPhones in sight that are paired, and not with this Mac.
+var strangers = 0
 // Bonjour drops the iPhone for a moment whenever the Mac's DNS settings change, which is exactly
 // when the link gets used. So the last iPhone seen stays usable for a short while after it vanishes.
-var lastPhone: NWEndpoint?
+var lastPhone: Phone?
 var lastSeen = Date.distantPast
 let grace: TimeInterval = 20
 
@@ -111,13 +126,23 @@ var connections: UInt64 = 0
 // Look for the iPhone's service, on peer-to-peer Wi-Fi as well as any network or cable both are on.
 let browseParameters = NWParameters()
 browseParameters.includePeerToPeer = via != "cable" // cable only: leave the peer-to-peer radio alone
-let browser = NWBrowser(for: .bonjour(type: serviceType, domain: nil), using: browseParameters)
+// With each iPhone comes what it advertises: the IDs of the pairings it holds.
+let browser = NWBrowser(for: .bonjourWithTXTRecord(type: serviceType, domain: nil), using: browseParameters)
 browser.browseResultsChangedHandler = { results, _ in
-  let found = results.map(\.endpoint)
+  var found: [Phone] = []
+  var unpaired = 0
+  for result in results {
+    let candidates = PeerTransport.candidates(among: keys, for: PeerTransport.advertisedIDs(in: result.metadata))
+    if candidates.isEmpty { unpaired += 1 } else { found.append(Phone(endpoint: result.endpoint, keys: candidates)) }
+  }
   if found.isEmpty != phones.isEmpty {
-    log(found.isEmpty ? "iPhone out of sight" : "iPhone in sight")
+    log(found.isEmpty ? "iPhone out of sight" : "iPhone in sight (key \(keys[found[0].keys[0]].label))")
+  }
+  if unpaired != strangers, unpaired > 0 {
+    log("an iPhone in sight isn't paired with this Mac: pair it from Nothering Link, or it is someone else's")
   }
   phones = found
+  strangers = unpaired
   if let phone = found.first {
     lastPhone = phone
     lastSeen = Date()
@@ -134,23 +159,30 @@ browser.stateUpdateHandler = { state in
 browser.start(queue: queue)
 
 /// A connection to the iPhone as it was last seen, which stays usable for a short while after it
-/// goes out of sight. Nil once it has been out of sight for longer.
-func connectToPhone() -> NWConnection? {
+/// goes out of sight. Nil once it has been out of sight for longer. It is made with the key the
+/// iPhone's advertisement points to; `missed` connections in a row that didn't come up move it
+/// on to the iPhone's next one, if it has another.
+func connectToPhone(missed: Int) -> (connection: NWConnection, key: String)? {
   guard let phone = phones.first ?? (Date().timeIntervalSince(lastSeen) < grace ? lastPhone : nil) else { return nil }
-  return NWConnection(to: phone, using: PeerTransport.parameters(secret: secret, wirelessOnly: via == "wireless", cableOnly: via == "cable"))
+  let key = keys[phone.keys[missed % phone.keys.count]]
+  let parameters = PeerTransport.parameters(keys: [key], wirelessOnly: via == "wireless", cableOnly: via == "cable")
+  return (NWConnection(to: phone.endpoint, using: parameters), key.label)
 }
 
-// The iPhone's proxy says on its event stream when it is stopped or its app is closed.
 var phoneStopped = false
-// The tests don't wait half a minute to see an unused connection closed.
-let idleTimeout = ProcessInfo.processInfo.environment["NOTHERING_P2P_IDLE"].flatMap { TimeInterval($0) } ?? 30
-let links = PhoneLinks(queue: queue, offersMultiplexing: multiplexes, idleTimeout: idleTimeout, connect: connectToPhone)
+// How long the link holds on to the iPhone after its last client: the event stream for half a
+// minute, and a connection without a stream for 10 seconds. The tests don't wait that long.
+let lingerOverride = ProcessInfo.processInfo.environment["NOTHERING_P2P_IDLE"].flatMap { TimeInterval($0) }
+let watchLinger = lingerOverride ?? 30
+let links = PhoneLinks(queue: queue, offersMultiplexing: multiplexes, idleTimeout: lingerOverride ?? 10, connect: connectToPhone)
 links.log = { log($0) }
 // Whatever arrives on a connection that is shared says the iPhone is there, whoever it is for.
 links.onHeard = {
   if !phoneStopped { lastAnswered = Date() }
 }
-let watch = PhoneWatch(queue: queue, connect: connectToPhone, onEvent: { event in
+
+// The iPhone's proxy says on its event stream when it is stopped or its app is closed.
+let watch = PhoneWatch(queue: queue, open: links.open, onEvent: { event in
   log(event == .stopped ? "the proxy was stopped on the iPhone" : "Nothering was closed on the iPhone")
   // What it sent before no longer says it is there.
   phoneStopped = true
@@ -159,7 +191,7 @@ let watch = PhoneWatch(queue: queue, connect: connectToPhone, onEvent: { event i
 
 // Serve it on loopback only.
 func accept(_ fd: Int32) {
-  guard phones.first != nil || Date().timeIntervalSince(lastSeen) < grace else {
+  guard !phones.isEmpty || Date().timeIntervalSince(lastSeen) < grace else {
     close(fd)
     return
   }
@@ -219,7 +251,7 @@ viaTimer.resume()
 let watchTimer = DispatchSource.makeTimerSource(queue: queue)
 watchTimer.schedule(deadline: .now() + 1, repeating: 1)
 watchTimer.setEventHandler {
-  watch.want(Date().timeIntervalSince(lastClient) < 30)
+  watch.want(Date().timeIntervalSince(lastClient) < watchLinger)
 }
 watchTimer.resume()
 
@@ -247,6 +279,11 @@ if let stateFile {
       // Whether sessions share connections to the iPhone, how many of those are open, and how
       // many streams they carry. With an iPhone from before multiplexing: false, 0 and 0.
       "multiplexed": links.isMultiplexing,
+      // Which key the iPhone last answered to: a pairing's ID, "old" for the secret from before
+      // pairing, or nothing while it hasn't answered.
+      "key": links.answeredKey ?? "",
+      // How many iPhones are in sight that are paired, and not with this Mac.
+      "strangers": strangers,
       "links": links.connectionCount,
       "streams": links.streamCount,
       "up": bytesUp,

@@ -21,6 +21,8 @@ final class ProxyController {
   private(set) var macLinks: Set<ProxyServer.Link> = []
   /// Whether the Mac came in over peer-to-peer Wi-Fi within the last `linkTimeout`.
   private(set) var macIsWireless = false
+  /// The Macs this iPhone is paired with, which are the ones let in over peer-to-peer Wi-Fi.
+  private(set) var pairings = PairingStore.all()
   /// Lifetime traffic, kept across launches.
   private(set) var usage = ProxyController.loadUsage()
   /// Bytes relayed since the proxy last started, kept across launches so the last session stays visible.
@@ -42,8 +44,9 @@ final class ProxyController {
   private var lastSampledAt = ContinuousClock.now
   private var linkSeenAt: [ProxyServer.Link: ContinuousClock.Instant] = [:]
   private let keeper = BackgroundKeeper()
-  /// The cable-free way in: peer-to-peer Wi-Fi, handed to the proxy.
-  private let peerLink = PeerLink(secret: PeerSecret.value)
+  /// The cable-free way in: peer-to-peer Wi-Fi, handed to the proxy. It listens once there is
+  /// a pairing, for the Macs that hold one.
+  private let peerLink = PeerLink()
   private let terminationAlert = TerminationAlert()
   private var statsTimer: Timer?
 
@@ -116,6 +119,31 @@ final class ProxyController {
     return enabled
   }
 
+  /// Pairs with the Mac whose code this is (what its screen shows, as the camera read it), in
+  /// place of any Mac paired before. Throws `PeerPairing.Unreadable` for anything but a pairing
+  /// code of this version, and `PairingStore.Failure` if the Keychain doesn't take it.
+  @discardableResult
+  func pair(withCode code: String) throws -> PeerPairing {
+    let pairing = try PeerPairing(code: code)
+    try PairingStore.replace(with: pairing)
+    pairings = [pairing]
+    listenForPairedMacs()
+    return pairing
+  }
+
+  /// Forgets a Mac: its key is deleted, and its connections are closed.
+  func forget(_ pairing: PeerPairing) {
+    PairingStore.remove(pairing)
+    pairings.removeAll { $0.id == pairing.id }
+    listenForPairedMacs()
+  }
+
+  /// Starts the peer link over with the pairings as they are now, if the proxy is running.
+  private func listenForPairedMacs() {
+    guard let server, isRunning else { return }
+    peerLink.start(serving: server, keys: pairings.map(PeerTransport.Key.init))
+  }
+
   func toggle() async {
     if isRunning {
       UserDefaults.standard.set(true, forKey: Self.stoppedByHandKey)
@@ -144,7 +172,7 @@ final class ProxyController {
     }
     self.server = server
     PeerTransport.raiseFileLimit()
-    peerLink.start(serving: server)
+    peerLink.start(serving: server, keys: pairings.map(PeerTransport.Key.init))
     stats = ProxyServer.Stats()
     samples = []
     macLinks = []

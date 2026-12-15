@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """End-to-end checks for the Mac link tool, against the stand-in for the iPhone. Run by run.sh.
 
-  link_test.py LINK_PORT STATE_FILE PHONE_PID [BURST] [MODE] [PHONE_STATUS_FILE]
+  link_test.py LINK_PORT STATE_FILE PHONE_PID [BURST] [MODE] [PHONE_STATUS_FILE] [KEY]
 
 MODE says what the two ends are, and so what to expect of them:
 
-  multiplexed  both multiplex: sessions are streams inside a few connections (the default)
-  single       the stand-in answers as an iPhone from before multiplexing: a connection each
-  old-mac      the link greets as a Mac from before multiplexing: a connection each
+  multiplexed      both multiplex: sessions are streams inside a few connections (the default)
+  old-iphone       the stand-in answers as an iPhone from before multiplexing: a connection each
+  no-multiplexing  the link is told not to multiplex: a connection each
+
+KEY is the key the stand-in is expected to answer to: a pairing's ID, or "old" for the secret
+from before pairing.
 
 Everything stays on this Mac: the stand-in's proxy connects to servers this script runs.
 """
@@ -19,6 +22,7 @@ MODE = sys.argv[5] if len(sys.argv) > 5 else "multiplexed"
 MULTIPLEXED = MODE == "multiplexed"
 # What the stand-in's side counts (see FakePhone): what the iPhone app goes by.
 PHONE_STATUS = sys.argv[6] if len(sys.argv) > 6 else None
+KEY = sys.argv[7] if len(sys.argv) > 7 else None
 LOOPBACK = socket.inet_aton("127.0.0.1")
 failures = []
 figures = {}
@@ -37,6 +41,11 @@ def check(ok, what):
 def state():
     with open(STATE) as f:
         return json.load(f)
+
+
+def quiet(s):
+    """No session open. The link's own event stream is a stream too, while it is open."""
+    return s["active"] == 0 and s["pending"] == 0 and s["streams"] == (1 if MULTIPLEXED and s["watching"] else 0)
 
 
 def phone():
@@ -287,7 +296,7 @@ async def dropped(tcp_port):
     cut = sum(not isinstance(r, float) for r in results)
     check(cut > 0 and elapsed < 5, f"dropped: {cut} of {count} sessions on the cut connections are closed at once, none left hanging ({elapsed:.2f}s)")
     await burst(ports, count, "dropped: the same burst again goes through on new connections")
-    check(await until(lambda s: s["multiplexed"] and s["active"] == 0, 8), "dropped: the link is multiplexed still, with nothing left open")
+    check(await until(lambda s: s["multiplexed"] and quiet(s), 8), "dropped: the link is multiplexed still, with nothing left open")
     for server in servers:
         server.close()
 
@@ -302,7 +311,7 @@ async def silent(tcp_port):
         check(False, "silent: a session isn't answered by an iPhone that went quiet")
     except Exception:
         check(9 < time.monotonic() - started < 13, f"silent: a session unanswered for 10 seconds is closed ({time.monotonic() - started:.1f}s)")
-    check(await until(lambda s: s["links"] == 0, 3), "silent: and the connection it was on is dropped, not waited on")
+    check(await until(lambda s: s["links"] == 0, 3), "silent: and every connection that was as quiet is dropped, not waited on")
     os.kill(PHONE_PID, signal.SIGCONT)
     try:
         await asyncio.wait_for(fetch(tcp_port, b"after"), 10)
@@ -357,6 +366,8 @@ async def main():
     except Exception as error:
         check(False, f"TCP: a CONNECT goes through ({error!r})")
     check(await until(lambda s: s["multiplexed"] == MULTIPLEXED, 3), f"state: the link says it is {'multiplexed' if MULTIPLEXED else 'not multiplexed'}")
+    if KEY:
+        check(await until(lambda s: s["key"] == KEY, 3), f"state: the iPhone answered to the key expected, {KEY} ({state()['key']})")
     try:
         answered = await datagrams(udp_port, 40)
         check(answered == 40, f"UDP: datagrams go out as frames and their answers come back as datagrams ({answered} of 40)")
@@ -365,9 +376,9 @@ async def main():
 
     await ends(tcp_port)
     await burst(echo_ports, BURST, "burst", f"burst of {BURST}")
-    check(await until(lambda s: s["active"] == 0 and s["streams"] == 0, 8), "state: no session stays open once its connection has ended")
-    check(await until(lambda s: time.time() - s["answered"] < 5 and s["pending"] == 0, 5), "state: the iPhone was heard from, and nothing is left pending")
-    check(await until(lambda s: s["watching"], 8), "state: the event stream is open")
+    check(await until(lambda s: s["watching"], 3), "state: the event stream is open while the link is in use")
+    check(await until(quiet, 8), "state: no session stays open once its connection has ended")
+    check(await until(lambda s: time.time() - s["answered"] < 8 and s["pending"] == 0, 5), "state: the iPhone was heard from, and nothing is left pending")
     await large(echo_ports)
 
     # Well past what a browser opens at once, and past the 150 that used to queue for seconds.
@@ -375,7 +386,7 @@ async def main():
     # no more than its queue holds in one instant either: 150 is as far as that goes.
     for count in (150, 500, 1000) if MULTIPLEXED else (150,):
         await burst(echo_ports, count, f"burst of {count}", f"burst of {count}")
-    check(await until(lambda s: s["active"] == 0 and s["streams"] == 0 and s["pending"] == 0, 10), "state: nothing is left open after the bursts")
+    check(await until(quiet, 10), "state: nothing is left open after the bursts")
     if PHONE_STATUS:
         # The link's own event stream is a session on the stand-in's side for as long as it is open.
         check(await until(lambda p: p["active"] <= 1, 10, phone), f"state: nothing is left open on the iPhone's side either ({phone()})")
@@ -383,8 +394,10 @@ async def main():
     if MULTIPLEXED:
         check(1 < most["links"] <= 4, f"state: the bursts were spread over more than one connection, and no more than 4 ({most['links']})")
         check(most["streams"] > 100, f"state: hundreds of streams were open at once ({most['streams']})")
-        # An unused link holds no connection (the stand-in's link is told to wait 3 seconds, not 30).
-        check(await until(lambda s: s["links"] == 0, 10), "state: connections without streams are closed after a while")
+        # An unused link holds no connection: the event stream is let go a while after the last
+        # client, and a connection a while after its last stream (3 seconds each here, where an
+        # installed link waits 30 and 10).
+        check(await until(lambda s: s["links"] == 0 and not s["watching"], 12), "state: an unused link lets go of its event stream and its connections")
         await burst(echo_ports, 20, "after the connections were closed for being idle")
         await dropped(tcp_port)
         await silent(tcp_port)
@@ -400,11 +413,11 @@ async def main():
 
     # The proxy is switched off on the stand-in: the link hears it on the event stream, and so
     # does a client that asked for the event stream itself (command 0x84), through the link.
-    print("        (event stream open right after the restart and bursts: %s)" % state()["watching"])
     check(await until(lambda s: s["watching"], 8), "state: the event stream is open again after the restart")
     reader, writer = await greet()
     writer.write(b"\x05\x84\x00\x01" + bytes(6))
     check((await reader.readexactly(10))[1] == 0, "events: a client's own event stream is accepted through the link")
+    check(state()["watching"], "state: the link's own event stream is open as the proxy is about to stop")
     os.kill(PHONE_PID, signal.SIGUSR1)
     try:
         check(await asyncio.wait_for(reader.read(1), 4) == b"\x01", "events: 'stopped' arrives on it as the proxy stops")

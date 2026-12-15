@@ -1,10 +1,13 @@
 #!/bin/bash
 # Checks the Mac side without an iPhone. Builds the link tool and a stand-in for the iPhone app
-# (the same proxy and peer link, run on this Mac), then sends TCP, UDP and bursts of connections
-# through them, ends streams from either side, cuts and silences the connections between them,
-# restarts the stand-in's listener, and switches its proxy off: once with both ends multiplexing,
-# and once each with an iPhone and a Mac from before multiplexing. Before that: the UDP
-# translation, the multiplexer on its own, and what the helper decides (helper_test.sh).
+# (the same proxy and peer link, run on this Mac), pairs them as the apps do (a new key, read
+# back from the code the Mac shows), then sends TCP, UDP and bursts of connections through them,
+# ends streams from either side, cuts and silences the connections between them, restarts the
+# stand-in's listener, and switches its proxy off: once with both ends multiplexing, once with
+# the stand-in as an iPhone from before multiplexing and pairing, and once with the link told
+# not to multiplex. Then the stand-in changes from the old build to the paired one under a link
+# that keeps running. Before all that: the UDP translation, the multiplexer and the pairing on
+# their own, and what the helper and its scripts decide (helper_test.sh, pairing_test.sh).
 #
 #   Prototype/Tests/run.sh [first burst's size, 100 by default]
 #
@@ -24,48 +27,93 @@ mkdir -p "$OUT"
 cd "$OUT"
 echo "building…"
 "${SWIFT[@]}" -parse-as-library -emit-module -emit-library -module-name ProxyCore -o libProxyCore.dylib "$ROOT"/ProxyCore/Sources/*.swift
-# What the iPhone app and the link tool share: the connection parameters and the multiplexer.
-SHARED=("$ROOT/iOS/App/PeerTransport.swift" "$ROOT/iOS/App/PeerMux.swift" "$ROOT/iOS/App/PeerMuxConnection.swift")
+# What the iPhone app and the link tool share: the pairing, the connection parameters and the multiplexer.
+SHARED=("$ROOT/iOS/App/PeerPairing.swift" "$ROOT/iOS/App/PeerTransport.swift" "$ROOT/iOS/App/PeerMux.swift" "$ROOT/iOS/App/PeerMuxConnection.swift")
 "${SWIFT[@]}" -I . -L . -lProxyCore -o fake-phone "$HERE/FakePhone/main.swift" "$ROOT/iOS/App/PeerLink.swift" "${SHARED[@]}"
 # The link tool also takes the proxy's stream over a plain socket, for its local clients.
 "${SWIFT[@]}" -o nothering-p2p-link "$ROOT"/Prototype/MacLink/*.swift "${SHARED[@]}" "$ROOT/ProxyCore/Sources/ByteStream.swift" "$ROOT/ProxyCore/Sources/SocketStream.swift"
 "${SWIFT[@]}" -parse-as-library -o translation-checks "$HERE/TranslationChecks.swift" "$ROOT/Prototype/MacLink/DatagramTranslation.swift"
 "${SWIFT[@]}" -parse-as-library -o mux-checks "$HERE/MuxChecks.swift" "$ROOT/iOS/App/PeerMux.swift"
+"${SWIFT[@]}" -parse-as-library -o pairing-checks "$HERE/PairingChecks.swift" "$ROOT/iOS/App/PeerPairing.swift" "$ROOT/iOS/App/PeerTransport.swift"
 
 ./translation-checks
 ./mux-checks
+./pairing-checks
 "$HERE/helper_test.sh"
+"$HERE/pairing_test.sh"
 
-openssl rand -hex 32 > secret
+# Paired as the apps are: the Mac's side makes a key and writes it to its key file, and the
+# stand-in reads the code the Mac would show. A Mac that was set up before pairing also still
+# holds the secret from then, below the pairing, as Pair iPhone… leaves it.
+rm -f pairing-code key key-with-old old-secret
+PAIRING="$(./pairing-checks --pair pairing-code key)"
+openssl rand -hex 32 > old-secret
+cat key old-secret > key-with-old
+
 PHONE=""; LINK=""
 trap 'kill $PHONE $LINK 2>/dev/null || true' EXIT
 
-# One round of the checks: a stand-in iPhone and a link, each started with the flags given.
-round() {
-  local mode="$1" phone_flags="$2" link_flags="$3"
-  rm -f state.json phone.json
-  # shellcheck disable=SC2086
-  DYLD_LIBRARY_PATH=. ./fake-phone --secret-file secret --service "$SERVICE" --port "$PROXY_PORT" --status-file "$OUT/phone.json" $phone_flags > "phone-$mode.log" 2>&1 &
+start_phone() { # <log name> <flags…>
+  local name="$1"; shift
+  rm -f phone.json
+  DYLD_LIBRARY_PATH=. ./fake-phone --service "$SERVICE" --port "$PROXY_PORT" --status-file "$OUT/phone.json" "$@" > "phone-$name.log" 2>&1 &
   PHONE=$!
-  for _ in $(seq 1 50); do grep -q ready "phone-$mode.log" 2>/dev/null && break; sleep 0.1; done
-  grep -q ready "phone-$mode.log" || { echo "the stand-in iPhone didn't start:"; cat "phone-$mode.log"; exit 1; }
-  # shellcheck disable=SC2086
-  NOTHERING_P2P_SERVICE="$SERVICE" NOTHERING_P2P_IDLE=3 ./nothering-p2p-link --secret-file secret --port "$LINK_PORT" --state-file "$OUT/state.json" $link_flags 2> "link-$mode.log" &
+  for _ in $(seq 1 50); do grep -q ready "phone-$name.log" 2>/dev/null && break; sleep 0.1; done
+  grep -q ready "phone-$name.log" || { echo "the stand-in iPhone didn't start:"; cat "phone-$name.log"; exit 1; }
+}
+
+start_link() { # <log name> <key file> <flags…>
+  local name="$1" keys="$2"; shift 2
+  rm -f state.json
+  # An unused connection is closed after 3 seconds here, not 30.
+  NOTHERING_P2P_SERVICE="$SERVICE" NOTHERING_P2P_IDLE=3 ./nothering-p2p-link --secret-file "$keys" --port "$LINK_PORT" --state-file "$OUT/state.json" "$@" 2> "link-$name.log" &
   LINK=$!
   for _ in $(seq 1 50); do [ -s state.json ] && break; sleep 0.1; done
-  local failed=0
-  python3 "$HERE/link_test.py" "$LINK_PORT" "$OUT/state.json" "$PHONE" "$BURST" "$mode" "$OUT/phone.json" || failed=1
-  kill $PHONE $LINK 2>/dev/null || true
-  wait $PHONE $LINK 2>/dev/null || true
-  PHONE=""; LINK=""
+}
+
+stop() { # <pid variable>
+  local pid="${!1}"
+  [ -n "$pid" ] || return 0
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  eval "$1=''"
+}
+
+# One round of the checks. The last word is the key the iPhone is expected to answer to.
+round() { # <mode> <phone flags> <key file> <link flags> <key>
+  local mode="$1" failed=0
+  # shellcheck disable=SC2086
+  start_phone "$mode" $2
+  # shellcheck disable=SC2086
+  start_link "$mode" "$3" $4
+  python3 "$HERE/link_test.py" "$LINK_PORT" "$OUT/state.json" "$PHONE" "$BURST" "$mode" "$OUT/phone.json" "$5" || failed=1
+  stop PHONE; stop LINK
   return $failed
 }
 
 BURST="${1:-100}"
 FAILED=0
-# Both ends multiplex.
-round multiplexed "" "" || FAILED=1
-# The fallbacks, each way round: an iPhone from before multiplexing, and a Mac from before it.
-round single "--no-multiplexing" "" || FAILED=1
-round old-mac "" "--no-multiplexing" || FAILED=1
+# Both ends multiplex, and are paired.
+round multiplexed "--pairing-file pairing-code" key "" "$PAIRING" || FAILED=1
+# An iPhone still on the build from before multiplexing and pairing, and a Mac that has been
+# paired already: the link has to fall back to the old secret, and to a connection per session.
+round old-iphone "--old-secret-file old-secret --no-multiplexing" key-with-old "" old || FAILED=1
+# A paired Mac told not to multiplex, which the iPhone serves as it serves a Mac from before it.
+round no-multiplexing "--pairing-file pairing-code" key "--no-multiplexing" "$PAIRING" || FAILED=1
+
+# The iPhone's app is updated and paired while the link keeps running: the link has to move from
+# the old secret to the pairing, and to multiplexing, by itself.
+echo "-- the iPhone changes from the old build to the paired one"
+start_phone before "--old-secret-file" old-secret "--no-multiplexing"
+start_link transition key-with-old
+python3 "$HERE/brief_check.py" "$LINK_PORT" "$OUT/state.json" old 0 || FAILED=1
+stop PHONE
+start_phone after "--pairing-file" pairing-code
+python3 "$HERE/brief_check.py" "$LINK_PORT" "$OUT/state.json" "$PAIRING" 1 || FAILED=1
+# And the other way, for an iPhone put back on the old build.
+stop PHONE
+start_phone back "--old-secret-file" old-secret "--no-multiplexing"
+python3 "$HERE/brief_check.py" "$LINK_PORT" "$OUT/state.json" old 0 || FAILED=1
+stop PHONE; stop LINK
+
 [ "$FAILED" -eq 0 ] && echo "all rounds: ok" || { echo "some checks FAILED"; exit 1; }
