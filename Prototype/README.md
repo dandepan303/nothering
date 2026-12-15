@@ -209,8 +209,8 @@ connections and about 900 streams, and afterwards none, on either side.
 Without multiplexing, more than about 230 at once fail outright: each is a connection to the
 iPhone's listener, which holds 128 that haven't been accepted. Against the real iPhone, still on
 the build from before multiplexing, the new Mac side falls back as intended: 150 at once over
-the radio took 1.4 seconds, as they did before, and none stayed open. Multiplexing itself has
-not run on a real iPhone yet (see "What is not verified").
+the radio took 1.4 to 3.1 seconds, about what they took before, and none stayed open.
+Multiplexing itself has not run on a real iPhone yet (see "What is not verified").
 
 ## The end of a stream
 
@@ -328,6 +328,12 @@ Tested on an iPhone 17 Pro and macOS 27.2.1.
 - More than 128 connections to the link's local port in the same instant used to be refused by
   the system (the listen queue was full) before the link saw them. The link now accepts on a
   plain socket, on a queue of its own, and 1000 in the same instant got through.
+- The Mac side as it is now works with the iPhone app from before multiplexing and pairing, which
+  is what a Mac that is updated first meets. On the real iPhone, over the radio and over the
+  cable, with the old secret alone in the key file and with a pairing above it: TCP, UDP, and
+  bursts of 100 and 150 (1.4 to 3.1 seconds for 150 over the radio, on a cellular connection that
+  varied), with nothing left open afterwards. It falls back to the old secret and to a connection
+  for every session, as its log says.
 
 ## What is not verified
 
@@ -339,8 +345,8 @@ Tested on an iPhone 17 Pro and macOS 27.2.1.
   password. `pair.sh` and `install.sh` were run on copies, in a temporary folder, without root.
 - The iPhone's advertisement of its pairings, over the radio. On this Mac the link reads it
   from the stand-in at once. If it were late or missing, a Mac with only a pairing would still
-  try it; a Mac that still holds the old secret would try that first, and its pairing after 10
-  seconds.
+  try it; a Mac that still holds the old secret would try that first, twice, 10 seconds each,
+  and then its pairing.
 - Multiplexing on a real iPhone. Both ends of it have only met on this Mac, where the stand-in
   runs the iPhone's own `PeerLink`, `PeerMux` and `ProxyServer`, over loopback. Over the radio:
   how bursts, long downloads and UDP behave with streams sharing a connection that loses packets,
