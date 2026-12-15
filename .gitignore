@@ -11,9 +11,11 @@ fastlane/.env*
 fastlane/report.xml
 fastlane/README.md
 
-# Peer-to-peer link secret, generated per machine
+# The peer-to-peer link's secret from before pairing, which builds then wrote here. Nothing uses
+# it any more; a copy left in a checkout stays out of the repository (and out of the app: see
+# Project.swift).
 iOS/App/PeerSecret.swift
 /secret
 
-# The built Mac app (it holds the pairing secret)
+# What Prototype/build-app.sh, build-ios.sh and Tests/run.sh build
 Prototype/build/

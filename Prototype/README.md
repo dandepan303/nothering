@@ -10,6 +10,9 @@ A working prototype of a third way for the Mac to reach the iPhone's proxy: peer
 - `PeerTransport.swift`: the Bonjour service type and the connection parameters (TCP + TLS with a
   pre-shared key, `includePeerToPeer`, keepalive that drops a vanished peer in about 20 seconds).
   The listener stays off the cellular interface.
+- `PeerPairing.swift`, `PairingStore.swift`, `PairingView.swift`: the key a Mac and an iPhone
+  share (see "Pairing" below), where the iPhone keeps it (the Keychain), and "Pair with a Mac",
+  which scans it off the Mac's screen.
 - `PeerLink.swift`: an `NWListener` advertising the service. It reads the greeting that opens
   each connection: a Mac that offers multiplexing gets a multiplexed connection, whose streams
   are handed to the proxy one by one; any other gets its connection handed over as one session.
@@ -27,9 +30,10 @@ A working prototype of a third way for the Mac to reach the iPhone's proxy: peer
   as present; starts the proxy with the app unless it was stopped by hand. Whether the proxy
   stays on after the last Mac leaves is the opt-in "Keep running without a Mac" setting, merged
   in from the `keep-proxy-running` branch (off by default, as upstream behaves today).
-- `ContentView.swift`: a "Mac connected wirelessly" label.
-- `Project.swift`: `NSBonjourServices`, and team, bundle prefix and display name from the
-  environment, so a fork builds under its own IDs.
+- `ContentView.swift`: a "Mac connected wirelessly" label, and the pairing ("Pair with a Mac",
+  "Forget This Mac").
+- `Project.swift`: `NSBonjourServices`, the camera's usage description, and team, bundle prefix
+  and display name from the environment, so a fork builds under its own IDs.
 
 **Mac** (`Prototype/MacLink`)
 
@@ -49,29 +53,40 @@ to USB and hotspot.
   client at once. Each client is the proxy's own `SocketStream`, compiled into the tool.
 - `DatagramTranslation.swift`: that translation, on its own so it can be checked.
 - `PhoneWatch.swift`: the proxy's event stream (`0x84`), kept open while the link is in use, so
-  the Mac knows at once when the proxy is stopped on the iPhone.
+  the Mac knows at once when the proxy is stopped on the iPhone. It is a session like any other.
 
-The state file says, about once a second, whether the iPhone is in sight, what carries the link,
-when the iPhone was last heard from (`answered`), how many sessions are open (`active`) and how
-many of those it hasn't answered yet (`pending`), whether the link is multiplexed, and how many
-connections to the iPhone are shared (`links`) and how many streams they carry (`streams`).
+The state file says, about once a second, whether an iPhone of this Mac's is in sight, what
+carries the link, when the iPhone was last heard from (`answered`), how many sessions are open
+(`active`) and how many of those it hasn't answered yet (`pending`), whether the link is
+multiplexed, how many connections to the iPhone are shared (`links`) and how many streams they
+carry (`streams`), which key the iPhone answered to (`key`: a pairing's ID, or `old`), and how
+many iPhones are in sight that are paired with some other Mac (`strangers`).
 
 ## Trying it
 
-The pre-shared key is compiled into the iPhone app from `iOS/App/PeerSecret.swift`, which is not
-committed. Generate one, and give the Mac tool the same value:
+Neither app carries a key. Build both, set the Mac up, and pair them:
 
 ```sh
-openssl rand -hex 32 > secret
-printf 'enum PeerSecret {\n  static let value = "%s"\n}\n' "$(cat secret)" > iOS/App/PeerSecret.swift
-
 TUIST_TEAM_ID=<your team> TUIST_BUNDLE_PREFIX=<your.prefix> TUIST_DISPLAY_NAME="Nothering P2P" tuist generate
-# build and run the NotheringiOS scheme on an iPhone, then on the Mac:
+# build and run the NotheringiOS scheme on an iPhone, or, without a developer account that stays
+# signed in to Xcode, build an unsigned .ipa for a tool that signs and installs it (Sideloadly, AltStore):
+TUIST_BUNDLE_PREFIX=<your.prefix> Prototype/build-ios.sh   # writes Prototype/build/Nothering-P2P.ipa
 
+Prototype/build-app.sh                                     # writes Prototype/build/Nothering Link.app
+```
+
+Open Nothering Link on the Mac, choose Set Up, then Pair iPhone… (each asks for an administrator
+password). It shows a code. On the iPhone, open the app, choose Pair with a Mac, and scan it.
+See "The whole Mac side as one app" below for what Set Up installs.
+
+The link tool alone gives a SOCKS5 port, and takes the same key file the helper keeps (a
+pairing's code on a line of its own):
+
+```sh
 swiftc -O -swift-version 5 -o nothering-p2p-link Prototype/MacLink/*.swift \
-  iOS/App/PeerTransport.swift iOS/App/PeerMux.swift iOS/App/PeerMuxConnection.swift \
+  iOS/App/PeerPairing.swift iOS/App/PeerTransport.swift iOS/App/PeerMux.swift iOS/App/PeerMuxConnection.swift \
   ProxyCore/Sources/ByteStream.swift ProxyCore/Sources/SocketStream.swift
-./nothering-p2p-link --secret-file secret --port 11081
+./nothering-p2p-link --secret-file <key file> --port 11081
 curl --socks5-hostname 127.0.0.1:11081 https://ipinfo.io/org
 ```
 
@@ -80,8 +95,58 @@ the iPhone is plugged in. `--no-multiplexing` goes back to a connection for ever
 installed link, the file `/Users/Shared/nothering-link.no-mux` does the same (`touch` it, and the
 link restarts without multiplexing; remove it, and it is back).
 
-Without a developer account that stays signed in to Xcode, `Prototype/build-ios.sh secret` builds
-the iPhone app as an unsigned `.ipa` for a tool that signs and installs it (Sideloadly, AltStore).
+## Pairing
+
+The radio is open to anyone nearby, so the TLS between the Mac and the iPhone is keyed by
+something only the two of them hold. That used to be one secret, compiled into the iPhone app and
+carried inside the Mac app, which tied every build to one pair of devices. Now the two are paired:
+
+- **On the Mac**, Pair iPhone… in Nothering Link makes 32 random bytes, hands them to the helper
+  (`Helper/pair.sh`, as root, after the same password prompt Set Up uses), and shows them as a QR
+  code. The key goes to the helper through a file only the user can read, whose path is the
+  script's argument: it is never an argument itself, is not logged, and is in no app bundle. The
+  helper keeps it in `/usr/local/libexec/nothering-tun/p2p-secret`, readable by root only.
+- **On the iPhone**, Pair with a Mac scans that code (VisionKit's scanner, QR codes only) and
+  keeps the key in the Keychain, for this device only: it isn't synced and doesn't move to
+  another iPhone with a backup. The peer link listens only once there is a pairing. Forget This
+  Mac deletes the key and closes that Mac's connections.
+- **The code** is text: `nothering-pair:1:<ID>:<key>:<name>`, the key and the Mac's name in
+  URL-safe base64. The ID is the first four bytes of a hash of the key, in hex. A code that is
+  damaged, or of another version, is refused, and the iPhone says which.
+- **The ID names the key.** It is the TLS pre-shared-key identity, and the iPhone listens with
+  every pairing it holds, so one iPhone can take several Macs. The app's interface keeps one for
+  now: pairing takes the place of the pairing before. The iPhone also advertises the IDs of its
+  pairings beside its Bonjour service (they are no secret: TLS sends a key's ID in the clear), so
+  a Mac knows which iPhone in sight is its own, leaves other people's alone, and says so when the
+  one in range isn't paired with it.
+
+The pairing is removed with the helper (Remove Helper…). If the iPhone app is signed again under
+another Apple ID, its Keychain items don't follow, and it has to be paired again.
+
+### Coming from a build with the compiled-in secret
+
+A Mac that was set up before pairing has that secret as its key file, and an iPhone on that build
+expects it. Nothing has to be done in one sitting, and the link keeps working at every step but
+the one that replaces the iPhone's app:
+
+1. **Update the Mac** (open the new Nothering Link, Update Helper…). The update keeps the key
+   file, and the new link still speaks to the old iPhone app: with the old secret, and a
+   connection for every session. The panel says "Still on the key from before pairing".
+2. **Pair iPhone…** on the Mac, and leave the code on the screen. The new key goes above the old
+   secret in the key file, and the old secret stays: an iPhone that advertises no pairing is one
+   on the old build, and the link goes on using the old secret with it. So this step can be done
+   early, and doesn't cut anything off.
+3. **Update the iPhone's app.** This is the one gap: the new app has no key until it has scanned
+   the code, and the Mac has no internet through the iPhone meanwhile. Nothing in step 4 needs
+   the internet.
+4. **Pair with a Mac** on the iPhone: scan the code. The iPhone starts listening and advertises
+   the pairing, the link moves to it by itself (and to multiplexing), and the helper drops the
+   old secret from the key file once the iPhone has answered to the pairing.
+
+If the code's window was closed before the iPhone scanned it, Pair iPhone… again makes a new one;
+the old secret is still there until a pairing has worked. `Tests/run.sh` plays this through: a
+stand-in iPhone on the old secret, a link with a pairing above that secret, then the stand-in
+replaced by a paired one, with the link left running.
 
 ## Multiplexing
 
@@ -107,12 +172,14 @@ bursts queue. Now they are streams inside a few connections that stay open.
   reader takes data (in steps of 64 KB). A writer without credit waits. A stream nobody reads
   therefore holds 256 KB at most, on either end, and doesn't hold up the streams beside it.
 - **Connections.** The Mac keeps up to 4. A new stream goes to the one with the fewest; once
-  that one carries 8, another is opened. One without a stream for 30 seconds is closed, so an
-  unused link keeps the radio no busier than before. One that fails resets its streams, and
-  the next session opens a new one. One the iPhone has gone silent on (a session's greeting
-  unanswered for 10 seconds, and nothing else arriving) is dropped rather than waited on. One
-  that the system says has a better path (the cable, once it is plugged in) is given up when
-  its streams have ended.
+  that one carries 8, another is opened. One without a stream for 10 seconds is closed. The
+  link's own event stream, kept for half a minute after the last client as before, is what
+  keeps one open while the link is in use, so an unused link keeps the radio no busier than
+  it did. One that fails resets its streams, and the next session opens a new one. When a
+  session's greeting goes unanswered for 10 seconds and nothing else has arrived on its
+  connection, the iPhone has gone silent: that connection, and every other that was as quiet,
+  is dropped rather than waited on. One that the system says has a better path (the cable,
+  once it is plugged in) is given up when its streams have ended.
 - **Presence.** The iPhone's app takes a Mac for gone when no new connection came for 15 seconds.
   With connections that stay open, each new stream counts as one did: over the radio as the
   wireless Mac, over the cable as a USB client. The helper's check every 9 seconds is a session
@@ -170,14 +237,24 @@ Prototype/Tests/run.sh
 ```
 
 builds the link tool and a stand-in for the iPhone app (the same proxy and peer link, run on the
-Mac under a service type of its own, so it never meets a real iPhone or an installed link), and
-sends TCP, UDP and bursts of up to 1000 connections through them, 8 MB each way past a reader that
-stalls, ends streams from either side, cuts the connections between them mid-burst, stops the
-stand-in answering, restarts its listener, and switches its proxy off. It does that three times:
-with both ends multiplexing, with the stand-in answering as an iPhone from before multiplexing,
-and with the link greeting as a Mac from before it. Before that it runs the multiplexer's own
-checks (`Tests/MuxChecks.swift`), the UDP translation's, and `Tests/helper_test.sh`, which plays a
-script of networks coming and going at `helper.sh` and checks what it decides.
+Mac under a service type of its own, so it never meets a real iPhone or an installed link), pairs
+them as the apps are paired (a key made as the Mac app makes it, read back from its code as the
+iPhone app reads it), and sends TCP, UDP and bursts of up to 1000 connections through them, 8 MB
+each way past a reader that stalls, ends streams from either side, cuts the connections between
+them mid-burst, stops the stand-in answering, restarts its listener, and switches its proxy off.
+It does that three times: with both ends multiplexing; with the stand-in as an iPhone from before
+multiplexing and pairing, and a link that holds a pairing above the old secret; and with the link
+told not to multiplex. Then the stand-in changes from the old build to the paired one, and back,
+under a link that keeps running.
+
+Before that it runs, without any network: the multiplexer's own checks (`Tests/MuxChecks.swift`);
+the pairing's (`Tests/PairingChecks.swift`: the code made, read back, and refused when damaged or
+of another version; keys and IDs; which key a Mac tries with which iPhone; TLS handshakes between
+the two ends of a pairing, and against the wrong key); the UDP translation's;
+`Tests/helper_test.sh`, which plays a script of networks coming and going at `helper.sh` and
+checks what it decides; and `Tests/pairing_test.sh`, which runs `pair.sh`, `install.sh` and the
+helper's tidying on key files in a temporary folder. It also has the Mac app draw what Pair
+iPhone… shows, and reads the code back off the picture with the system's barcode reader.
 
 ## The whole Mac side as one app
 
@@ -192,21 +269,24 @@ itself, the rest of `Prototype/` wraps it:
   link last heard from the iPhone, and turns the interface off only once nothing has come from it
   for 12 seconds and it doesn't answer when asked. `tun` does the switching;
   `install.sh` and `uninstall.sh` put the helper in `/usr/local/libexec/nothering-tun` and take it out.
+- `Helper/pair.sh` puts a new pairing's key in the helper's key file (see "Pairing").
 - `MacApp/Monitor.swift`: "Nothering Link", a menu bar app that shows which link carries the Mac's
-  traffic, holds the settings, and sets the helper up. Two of the settings: "Use iPhone even on
-  Wi-Fi" (for a network that is slow or has no internet; the Mac is back on it the moment the
-  iPhone stops answering), and "Web over TCP only", off by default, which refuses QUIC so browsers
-  fall back to TCP connections (`Helper/no-quic.json`, added to sing-box's configuration).
-- `build-app.sh` builds `Nothering Link.app` with all of the above inside it, sing-box and the
-  pairing secret included, so the one app is everything a Mac needs:
+  traffic, holds the settings, sets the helper up, and pairs the Mac with an iPhone. Two of the
+  settings: "Use iPhone even on Wi-Fi" (for a network that is slow or has no internet; the Mac is
+  back on it the moment the iPhone stops answering), and "Web over TCP only", off by default,
+  which refuses QUIC so browsers fall back to TCP connections (`Helper/no-quic.json`, added to
+  sing-box's configuration).
+- `build-app.sh` builds `Nothering Link.app` with all of the above inside it, sing-box included,
+  so the one app is everything a Mac needs:
 
 ```sh
-Prototype/build-app.sh secret            # needs Xcode; writes Prototype/build/Nothering Link.app
+Prototype/build-app.sh                   # needs Xcode; writes Prototype/build/Nothering Link.app
 ```
 
-Open the app and choose Set Up (it asks for an administrator password once). The app is signed ad
-hoc, so on a Mac it was sent to, macOS blocks the first open until it is allowed under Privacy &
-Security. The secret inside it pairs with one iPhone: don't pass the app on.
+Open the app and choose Set Up, then Pair iPhone… (each asks for an administrator password). The
+app is signed ad hoc, so on a Mac it was sent to, macOS blocks the first open until it is allowed
+under Privacy & Security. It holds no key, so it can be passed on: each Mac it is set up on makes
+its own.
 
 ## What is known
 
@@ -249,6 +329,16 @@ Tested on an iPhone 17 Pro and macOS 27.2.1.
 
 ## What is not verified
 
+- Pairing on a real iPhone: the camera scan, the Keychain (kept, read back after a restart and
+  while locked, gone after Forget This Mac), and the listener starting once there is a key. What
+  was checked instead: the code the Mac app draws reads back as its pairing with the system's
+  barcode reader, and a stand-in that reads that code gets a link.
+- Pair iPhone… on a Mac, past the password prompt: nothing here could type an administrator
+  password. `pair.sh` and `install.sh` were run on copies, in a temporary folder, without root.
+- The iPhone's advertisement of its pairings, over the radio. On this Mac the link reads it
+  from the stand-in at once. If it were late or missing, a Mac with only a pairing would still
+  try it; a Mac that still holds the old secret would try that first, and its pairing after 10
+  seconds.
 - Multiplexing on a real iPhone. Both ends of it have only met on this Mac, where the stand-in
   runs the iPhone's own `PeerLink`, `PeerMux` and `ProxyServer`, over loopback. Over the radio:
   how bursts, long downloads and UDP behave with streams sharing a connection that loses packets,
@@ -262,6 +352,8 @@ Tested on an iPhone 17 Pro and macOS 27.2.1.
 
 ## What is not done
 
-- Pairing. The key is compiled in for one Mac.
+- More than one Mac in the iPhone app's interface. The Keychain store, the listener and the
+  advertisement take several pairings; "Pair with a Mac" replaces the one there is.
+- More than one iPhone for a Mac. The key file holds one pairing.
 - Handling a denied local network permission.
 - Any test of what iOS does to the listener after long lock times, suspension, or termination.
