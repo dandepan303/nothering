@@ -96,6 +96,7 @@ final class PhoneLinks {
   /// How many connections in a row didn't come up. A refused key shows as just that, so the
   /// count is what gives the iPhone's other keys their turn.
   private var missed = 0
+  private var missLogged = Date.distantPast
   private let offersMultiplexing: Bool
   private var mode = Mode.unknown
   private var links: [Link] = []
@@ -107,6 +108,8 @@ final class PhoneLinks {
   var onHeard: (() -> Void)?
   /// Called with what is worth a line in the log.
   var log: ((String) -> Void)?
+  /// Called with what the key is called, each time the iPhone answers a connection made with it.
+  var onAnswered: ((String) -> Void)?
 
   /// The key the iPhone last answered to, by what it is called. Nil until it has answered.
   private(set) var answeredKey: String?
@@ -273,7 +276,11 @@ final class PhoneLinks {
       guard let self, attempts[id] != nil else { return }
       if connection.state != .ready {
         missed += 1
-        log?("no connection to the iPhone with key \(key) in \(Int(Self.answerTimeout)) seconds")
+        // Said once a minute at most: while the iPhone is out of reach, every session runs into it.
+        if Date().timeIntervalSince(missLogged) > 60 {
+          missLogged = Date()
+          log?("no connection to the iPhone with key \(key) in \(Int(Self.answerTimeout)) seconds")
+        }
       }
       failed(connection)
     }
@@ -293,6 +300,7 @@ final class PhoneLinks {
         if reply == [0x05, PeerTransport.multiplexMethod] || reply == [0x05, 0x00] {
           if answeredKey != key { log?("the iPhone answers to key \(key)") }
           answeredKey = key
+          onAnswered?(key)
         }
         switch reply {
         case [0x05, PeerTransport.multiplexMethod] where offersMultiplexing:

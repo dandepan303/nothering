@@ -100,12 +100,15 @@ let queue = DispatchQueue(label: "nothering.p2p.link")
 PeerTransport.onFailure = { log($0) }
 
 /// An iPhone in sight that this Mac has a key for, and which of its keys to try, likeliest first.
-struct Phone {
+struct Phone: Equatable {
   let endpoint: NWEndpoint
   let keys: [Int]
 }
 
 var phones: [Phone] = []
+/// The key the iPhone in sight last answered to, by its place in `keys`. Forgotten whenever
+/// what is in sight, or what it advertises, changes: that may be another build of its app.
+var settledKey: Int?
 /// iPhones in sight that are paired, and not with this Mac.
 var strangers = 0
 // Bonjour drops the iPhone for a moment whenever the Mac's DNS settings change, which is exactly
@@ -145,6 +148,7 @@ func sight(_ results: Set<NWBrowser.Result>) {
   if unpaired != strangers, unpaired > 0 {
     log("an iPhone in sight isn't paired with this Mac: pair it from Nothering Link, or it is someone else's")
   }
+  if found != phones { settledKey = nil }
   phones = found
   strangers = unpaired
   if let phone = found.first {
@@ -164,12 +168,19 @@ browser.stateUpdateHandler = { state in
 browser.start(queue: queue)
 
 /// A connection to the iPhone as it was last seen, which stays usable for a short while after it
-/// goes out of sight. Nil once it has been out of sight for longer. It is made with the key the
-/// iPhone's advertisement points to; `missed` connections in a row that didn't come up move it
-/// on to the iPhone's next one, if it has another.
+/// goes out of sight. Nil once it has been out of sight for longer.
+///
+/// It is made with the key the iPhone last answered to, as long as it has stayed in sight
+/// advertising the same, and otherwise with the likeliest of those its advertisement allows. `missed` connections in a row
+/// that didn't come up move it on to the iPhone's next key, if it has another, two tries each:
+/// an iPhone that is merely out of reach for a moment shouldn't cost a try with the wrong key.
 func connectToPhone(missed: Int) -> (connection: NWConnection, key: String)? {
   guard let phone = phones.first ?? (Date().timeIntervalSince(lastSeen) < grace ? lastPhone : nil) else { return nil }
-  let key = keys[phone.keys[missed % phone.keys.count]]
+  var order = phone.keys
+  if let settled = settledKey.flatMap(order.firstIndex) {
+    order.insert(order.remove(at: settled), at: 0)
+  }
+  let key = keys[order[(missed / 2) % order.count]]
   let parameters = PeerTransport.parameters(keys: [key], wirelessOnly: via == "wireless", cableOnly: via == "cable")
   return (NWConnection(to: phone.endpoint, using: parameters), key.label)
 }
@@ -181,6 +192,7 @@ let lingerOverride = ProcessInfo.processInfo.environment["NOTHERING_P2P_IDLE"].f
 let watchLinger = lingerOverride ?? 30
 let links = PhoneLinks(queue: queue, offersMultiplexing: multiplexes, idleTimeout: lingerOverride ?? 10, connect: connectToPhone)
 links.log = { log($0) }
+links.onAnswered = { label in settledKey = keys.firstIndex { $0.label == label } }
 // Whatever arrives on a connection that is shared says the iPhone is there, whoever it is for.
 links.onHeard = {
   if !phoneStopped { lastAnswered = Date() }
@@ -246,6 +258,7 @@ let keysChanged = DispatchSource.makeSignalSource(signal: SIGHUP, queue: queue)
 keysChanged.setEventHandler {
   guard let read = readKeys() else { return log("the key file changed and can't be read, or holds no key: keeping the keys as they were") }
   keys = read
+  settledKey = nil
   log("the key file changed. keys: \(keys.map(\.label).joined(separator: ", then "))")
   // What was remembered of the iPhone names keys by their place in the old list.
   lastPhone = nil

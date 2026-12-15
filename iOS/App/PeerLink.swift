@@ -178,9 +178,12 @@ private final class Listening {
     }
     peer.start(queue: queue)
     // A peer that went out of range mid-handshake never reaches a state of its own, and one
-    // that connects and says nothing would be kept for good.
+    // that connects and says nothing would be kept for good. Checked against the connection
+    // itself: by then its place in the table may belong to one that came later.
     queue.asyncAfter(deadline: .now() + Self.arrivalTimeout) { [weak self] in
-      self?.arriving.removeValue(forKey: id)?.cancel()
+      guard let self, arriving[id] === peer else { return }
+      arriving[id] = nil
+      peer.cancel()
     }
   }
 
