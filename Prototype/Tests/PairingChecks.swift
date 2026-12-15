@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Vision
 
 // Checks for PeerPairing and the keys made from it, run by Tests/run.sh.
 //
@@ -9,6 +10,9 @@ import Network
 //                                   QR code says, for the stand-in to read as the iPhone app does)
 //                                   to CODE, and the same line, which is the Mac's key file, to KEY
 //   pairing-checks --keys FILE      what the link makes of a key file: its keys' names, in order
+//   pairing-checks --read-picture PNG CODE
+//                                   read the QR code in a picture of what the Mac app shows, as
+//                                   the iPhone's camera would, and check it against the file CODE
 
 var failures = 0
 var checks = 0
@@ -286,6 +290,20 @@ enum Checks {
       // The ID is not a secret: it is what TLS sends in the clear.
       print(pairing.id)
       return
+    }
+    if arguments.count == 4, arguments[1] == "--read-picture" {
+      // The system's barcode reader, which is also what the iPhone app's scanner is built on.
+      let request = VNDetectBarcodesRequest()
+      request.symbologies = [.qr]
+      try? VNImageRequestHandler(url: URL(fileURLWithPath: arguments[2])).perform([request])
+      let read = (request.results ?? []).compactMap(\.payloadStringValue)
+      let shown = ((try? String(contentsOfFile: arguments[3], encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      check(read.count == 1, "the picture of the pairing sheet holds one QR code (\(read.count))")
+      check(read.first == shown && !shown.isEmpty, "which says what the Mac app says it shows")
+      let pairing = read.first.flatMap { try? PeerPairing(code: $0) }
+      check(pairing != nil && pairing?.code == shown, "and reads back as a pairing with that key")
+      print(failures == 0 ? "pairing sheet: ok (the code on the Mac's screen reads back as the pairing, key \(pairing?.id ?? "?"))" : "pairing sheet: \(failures) of \(checks) failed")
+      exit(failures == 0 ? 0 : 1)
     }
     if arguments.count == 3, arguments[1] == "--keys" {
       let read = PeerTransport.keys(inFile: (try? String(contentsOfFile: arguments[2], encoding: .utf8)) ?? "")

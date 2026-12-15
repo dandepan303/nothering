@@ -73,6 +73,15 @@ status() {
     echo "Helper: not running"
   fi
   if answers; then echo "iPhone: answering ($(link_name))"; else echo "iPhone: not answering"; fi
+  # Which key the iPhone answers to: this Mac's pairing, or the secret from before pairing.
+  if [ ! -s "$DIR/p2p-secret" ]; then
+    echo "Key: none (choose Pair iPhone… in Nothering Link)"
+  else
+    case "$(plutil -extract key raw -o - "$STATE" 2>/dev/null)" in
+      old) echo "Key: the secret from before pairing (Pair iPhone… in Nothering Link gives this Mac a key of its own)" ;;
+      [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) echo "Key: pairing $(plutil -extract key raw -o - "$STATE" 2>/dev/null)" ;;
+    esac
+  fi
   # Whether sessions share connections to the iPhone (both ends have to be new enough), known
   # once something has gone through.
   case "$(plutil -extract multiplexed raw -o - "$STATE" 2>/dev/null)" in

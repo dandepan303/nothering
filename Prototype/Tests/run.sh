@@ -35,12 +35,19 @@ SHARED=("$ROOT/iOS/App/PeerPairing.swift" "$ROOT/iOS/App/PeerTransport.swift" "$
 "${SWIFT[@]}" -parse-as-library -o translation-checks "$HERE/TranslationChecks.swift" "$ROOT/Prototype/MacLink/DatagramTranslation.swift"
 "${SWIFT[@]}" -parse-as-library -o mux-checks "$HERE/MuxChecks.swift" "$ROOT/iOS/App/PeerMux.swift"
 "${SWIFT[@]}" -parse-as-library -o pairing-checks "$HERE/PairingChecks.swift" "$ROOT/iOS/App/PeerPairing.swift" "$ROOT/iOS/App/PeerTransport.swift"
+# The menu bar app, as build-app.sh builds it, to look at what Pair iPhone… shows.
+"${SWIFT[@]}" -parse-as-library -o nothering-link-app "$ROOT/Prototype/MacApp/Monitor.swift" "$ROOT/iOS/App/PeerPairing.swift"
 
 ./translation-checks
 ./mux-checks
 ./pairing-checks
 "$HERE/helper_test.sh"
 "$HERE/pairing_test.sh"
+# The app draws its pairing sheet for a pairing made up for this, which is then read off the
+# picture as a camera would. Both files hold that key, which nothing else ever uses.
+./nothering-link-app --render-pairing pairing-sheet.png > pairing-sheet-code
+./pairing-checks --read-picture pairing-sheet.png pairing-sheet-code
+rm -f pairing-sheet.png pairing-sheet-code
 
 # Paired as the apps are: the Mac's side makes a key and writes it to its key file, and the
 # stand-in reads the code the Mac would show. A Mac that was set up before pairing also still

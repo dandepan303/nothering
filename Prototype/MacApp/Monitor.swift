@@ -1,15 +1,17 @@
 import AppKit
+import CoreImage.CIFilterBuiltins
 import CoreWLAN
 import Darwin
 import SwiftUI
 
 // Nothering Link: the menu bar app for the iPhone link, and the whole Mac side in one bundle.
 //
-// The helper that does the work (the link tool, sing-box, the switching scripts and the pairing
-// secret) sits in Resources/helper. Set Up copies it to /usr/local/libexec/nothering-tun as root
-// and starts it; that is the only step that needs a password. After that the app only reads what
-// the helper and the link write (their state and pid files), and its settings are small files in
-// /Users/Shared that the helper and the link follow.
+// The helper that does the work (the link tool, sing-box and the switching scripts) sits in
+// Resources/helper. Set Up copies it to /usr/local/libexec/nothering-tun as root and starts it.
+// Pair iPhone… makes the key the Mac and the iPhone share, hands it to the helper, and shows it
+// as a code for the iPhone to scan. Those two steps need a password; the app carries no key.
+// After that the app only reads what the helper and the link write (their state and pid files),
+// and its settings are small files in /Users/Shared that the helper and the link follow.
 
 // MARK: - Settings
 
@@ -135,19 +137,28 @@ enum Helper {
     return have == want ? .current : .outdated
   }
 
+  /// Whether the helper has a key: the Mac has been paired, or was set up before pairing with the
+  /// secret from then. The file is the helper's alone; that it is there is all the app can see.
+  static var hasKey: Bool {
+    FileManager.default.fileExists(atPath: installed + "/p2p-secret")
+  }
+
   /// Runs one of the bundled scripts as root, asking for an administrator password, and waits for
   /// it. Returns what the script printed, or nil if the password prompt was cancelled.
+  /// `argument` is handed to the script, and shows in the process list like any argument.
   @discardableResult
-  static func runAsRoot(_ script: String, prompt: String) -> String? {
+  static func runAsRoot(_ script: String, argument: String? = nil, prompt: String) -> String? {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
     process.arguments = [
       "-e", "on run argv",
       // Through bash, not executed directly: on a Mac the app was just carried to, the script is quarantined.
-      "-e", "do shell script \"/bin/bash \" & (quoted form of (item 1 of argv)) with prompt (item 2 of argv) with administrator privileges",
+      "-e", "set command to \"/bin/bash \" & (quoted form of (item 1 of argv))",
+      "-e", "if (count of argv) > 2 then set command to command & \" \" & (quoted form of (item 3 of argv))",
+      "-e", "do shell script command with prompt (item 2 of argv) with administrator privileges",
       "-e", "end run",
       bundled + "/" + script, prompt,
-    ]
+    ] + (argument.map { [$0] } ?? [])
     let output = Pipe()
     process.standardOutput = output
     process.standardError = Pipe()
@@ -163,7 +174,117 @@ enum Helper {
   }
 
   static func uninstall() -> String? {
-    runAsRoot("uninstall.sh", prompt: "Nothering Link wants to remove its helper.")
+    runAsRoot("uninstall.sh", prompt: "Nothering Link wants to remove its helper, and with it the pairing with the iPhone.")
+  }
+
+  /// Makes a new pairing and gives its key to the helper. Nil if the password prompt was
+  /// cancelled or the helper didn't take it; the Mac's keys are then as they were.
+  ///
+  /// The key must not be an argument (the process list shows those) and is never printed. It
+  /// goes through a file only this user can read, in the user's own temporary folder, whose
+  /// path is the argument; the file is gone again before this returns.
+  static func pair() -> PeerPairing? {
+    let pairing = PeerPairing.generate(name: Host.current().localizedName ?? "")
+    let path = FileManager.default.temporaryDirectory.appendingPathComponent("nothering-pairing-\(UUID().uuidString)").path
+    let file = open(path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+    guard file >= 0 else { return nil }
+    defer { unlink(path) }
+    let line = Array((pairing.code + "\n").utf8)
+    let written = write(file, line, line.count)
+    close(file)
+    guard written == line.count else { return nil }
+    let result = runAsRoot("pair.sh", argument: path, prompt: "Nothering Link wants to save a new pairing key for its helper. The iPhone then scans the code that appears.")
+    return result == "paired" ? pairing : nil
+  }
+}
+
+// MARK: - Pairing code
+
+enum PairingCode {
+  /// The pairing's code as a QR code, `side` points across.
+  static func image(for code: String, side: CGFloat) -> NSImage? {
+    let filter = CIFilter.qrCodeGenerator()
+    filter.message = Data(code.utf8)
+    // Read off a screen at arm's length: a quarter of the code may be lost and it still reads.
+    filter.correctionLevel = "Q"
+    guard let output = filter.outputImage else { return nil }
+    // Whole pixels per module, so the edges stay sharp.
+    let pixels = side * 2
+    let scale = max(1, (pixels / output.extent.width).rounded(.down))
+    let scaled = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+    guard let image = CIContext().createCGImage(scaled, from: scaled.extent) else { return nil }
+    return NSImage(cgImage: image, size: NSSize(width: side, height: side))
+  }
+}
+
+/// What Pair iPhone… shows once the helper has the key: the code, for the iPhone to scan.
+struct PairingSheet: View {
+  let pairing: PeerPairing
+  let close: () -> Void
+
+  var body: some View {
+    VStack(spacing: 14) {
+      Text("Scan this with the iPhone")
+        .font(.title3.bold())
+      Text("Open Nothering P2P on the iPhone, choose Pair with a Mac, and point the camera here.")
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+      if let image = PairingCode.image(for: pairing.code, side: 260) {
+        Image(nsImage: image)
+          .interpolation(.none)
+          .resizable()
+          .frame(width: 260, height: 260)
+          .padding(14)
+          .background(.white, in: .rect(cornerRadius: 12))
+          .accessibilityLabel("Pairing code")
+      }
+      Text("This code is the key: whoever scans it can use this Mac's link to your iPhone, so don't share a picture of it. It isn't shown again. If the iPhone didn't get it, choose Pair iPhone… once more.")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+      HStack {
+        Text("Key \(pairing.id)")
+          .font(.caption.monospaced())
+          .foregroundStyle(.tertiary)
+        Spacer()
+        Button("Done", action: close)
+          .keyboardShortcut(.defaultAction)
+      }
+    }
+    .padding(20)
+    .frame(width: 340)
+  }
+}
+
+/// The window the code is shown in. The key lives in it and nowhere else in the app: closing
+/// the window lets go of it.
+@MainActor
+final class PairingWindow: NSObject, NSWindowDelegate {
+  static let shared = PairingWindow()
+  private var window: NSWindow?
+
+  func show(_ pairing: PeerPairing) {
+    window?.close()
+    let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    window.title = "Pair iPhone"
+    window.isReleasedWhenClosed = false
+    window.delegate = self
+    window.contentView = NSHostingView(rootView: PairingSheet(pairing: pairing) { [weak window] in window?.close() })
+    window.setContentSize(window.contentView?.fittingSize ?? NSSize(width: 340, height: 480))
+    window.center()
+    // Over whatever is in front: the user just typed a password for this.
+    window.level = .floating
+    self.window = window
+    NSApp.activate(ignoringOtherApps: true)
+    window.makeKeyAndOrderFront(nil)
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    window?.contentView = nil
+    window = nil
   }
 }
 
@@ -178,11 +299,18 @@ struct LinkState {
   /// Whether sessions share a few connections to the iPhone, and how many of those are open.
   var multiplexed = false
   var links = 0
+  /// The key the iPhone last answered to: a pairing's ID, "old" for the secret from before
+  /// pairing, or nothing while it hasn't answered.
+  var key = ""
+  /// iPhones in sight that are paired, and not with this Mac.
+  var strangers = 0
 }
 
 enum Status: Equatable {
   case off
   case helperDown
+  /// The helper is set up and has no key: no iPhone has been paired.
+  case unpaired
   case using(carrier: String)
   /// On Wi-Fi or Ethernet, iPhone in range: it takes over if the network drops.
   case ready
@@ -201,7 +329,7 @@ enum Status: Equatable {
     switch self {
     case .using, .ready: .systemGreen
     case .connecting, .searching: .systemYellow
-    case .notFound, .helperDown: .systemRed
+    case .notFound, .helperDown, .unpaired: .systemRed
     case .off, .standingBy: nil
     }
   }
@@ -227,6 +355,7 @@ final class Monitor: ObservableObject {
   @Published var rateDown: Double = 0
   @Published var setup = Helper.setup
   @Published var isSettingUp = false
+  @Published var isPairing = false
 
   @Published var isOn = Settings.isOn { didSet { if isOn != Settings.isOn { Settings.isOn = isOn; refresh() } } }
   @Published var via = Settings.via { didSet { if via != Settings.via { Settings.via = via } } }
@@ -261,6 +390,21 @@ final class Monitor: ObservableObject {
     }
   }
 
+  /// Makes a new pairing, hands its key to the helper (which asks for a password), and shows
+  /// the code for the iPhone to scan.
+  func pair() {
+    guard !isPairing, !isSettingUp else { return }
+    isPairing = true
+    Task.detached {
+      let pairing = Helper.pair()
+      await MainActor.run {
+        self.isPairing = false
+        self.refresh()
+        if let pairing { PairingWindow.shared.show(pairing) }
+      }
+    }
+  }
+
   func refresh() {
     let setup = Helper.setup
     if self.setup != setup { self.setup = setup }
@@ -279,6 +423,8 @@ final class Monitor: ObservableObject {
     var status: Status
     if setup == .missing {
       status = .helperDown
+    } else if !Helper.hasKey {
+      status = .unpaired
     } else if !isOn {
       status = .off
     } else if tunnelOn {
@@ -339,6 +485,7 @@ final class Monitor: ObservableObject {
     switch status {
     case .off: "Off"
     case .helperDown: setup == .missing ? "Not set up yet" : "The helper isn't running"
+    case .unpaired: "Not paired with an iPhone"
     case let .using(carrier):
       "On via \(Self.name(of: carrier)) · ↑ \(bytes(Double(link.up))) ↓ \(bytes(Double(link.down)))"
     case .ready: "Ready · iPhone in range"
@@ -353,12 +500,18 @@ final class Monitor: ObservableObject {
     switch status {
     case .helperDown:
       return setup == .missing ? "Set up the helper once to let this Mac use the iPhone." : "Set the helper up again to restart it."
+    case .unpaired:
+      return "Pair this Mac with the iPhone: it shows a code for Nothering P2P on the iPhone to scan."
     case .searching, .notFound:
+      if link.strangers > 0 { return "An iPhone in range isn't paired with this Mac. Pair it again, and scan the code on that iPhone." }
       if via == .cable { return "Plug in the iPhone and open Nothering P2P on it." }
       if !wifiIsOn { return "Turn Wi-Fi on to reach the iPhone without a cable, or plug it in." }
       if status == .notFound { return "Open Nothering P2P on the iPhone, or plug it in." }
       return nil
     default:
+      // A Mac set up before pairing goes on with the secret from then until it is paired.
+      if link.key == "old" { return "Still on the key from before pairing. Pair iPhone… makes this Mac a key of its own; scan it once the iPhone has the new app." }
+      if !link.inSight, link.strangers > 0 { return "An iPhone in range isn't paired with this Mac." }
       return nil
     }
   }
@@ -372,6 +525,7 @@ final class Monitor: ObservableObject {
     case .searching: "Looking…"
     case .notFound: "Not found"
     case .helperDown: "Unknown"
+    case .unpaired: "Not paired"
     }
   }
 
@@ -404,6 +558,8 @@ final class Monitor: ObservableObject {
     state.down = (json["down"] as? NSNumber)?.uint64Value ?? 0
     state.multiplexed = json["multiplexed"] as? Bool ?? false
     state.links = json["links"] as? Int ?? 0
+    state.key = json["key"] as? String ?? ""
+    state.strangers = json["strangers"] as? Int ?? 0
     return state
   }
 
@@ -582,13 +738,16 @@ struct Panel: View {
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
       }
-      if monitor.isSettingUp {
+      if monitor.isSettingUp || monitor.isPairing {
         HStack(spacing: 6) {
           ProgressView().controlSize(.small)
           Text("Waiting for your password…").font(.caption).foregroundStyle(.secondary)
         }
       } else if monitor.setup != .current || monitor.status == .helperDown {
         Button(setupTitle) { monitor.runHelper() }
+          .controlSize(.small)
+      } else if monitor.status == .unpaired || monitor.link.key == "old" {
+        Button("Pair iPhone…") { monitor.pair() }
           .controlSize(.small)
       }
       if monitor.setup == .outdated, !monitor.isSettingUp {
@@ -608,7 +767,7 @@ struct Panel: View {
   }
 
   private var isError: Bool {
-    monitor.status == .notFound || monitor.status == .helperDown
+    monitor.status == .notFound || monitor.status == .helperDown || monitor.status == .unpaired
   }
 
   private var details: some View {
@@ -667,6 +826,8 @@ struct Panel: View {
         Divider()
         Button("Show Log") { NSWorkspace.shared.open(URL(fileURLWithPath: Monitor.logFile)) }
         if monitor.setup != .missing {
+          // Also for a Mac that is paired already: with a new iPhone, or to replace a key.
+          Button("Pair iPhone…") { monitor.pair() }
           Button("Remove Helper…") { monitor.runHelper(remove: true) }
         }
         Link("Nothering on GitHub", destination: URL(string: "https://github.com/devxoul/nothering")!)
@@ -687,13 +848,28 @@ struct Panel: View {
 @main
 enum Main {
   /// Besides running as the menu bar app:
-  ///   --install, --uninstall    set up or remove the helper (asks for a password), then exit
-  ///   --render-states FILE.png  draw every menu bar state, to check the icons
+  ///   --install, --uninstall     set up or remove the helper (asks for a password), then exit
+  ///   --render-states FILE.png   draw every menu bar state, to check the icons
+  ///   --render-pairing FILE.png  draw what Pair iPhone… shows, for a pairing made up on the
+  ///                              spot and installed nowhere, and print its code: to check that
+  ///                              the code on the screen reads back as the pairing
   static func main() {
     let arguments = CommandLine.arguments
     if let index = arguments.firstIndex(of: "--render-states"), arguments.count > index + 1 {
       StateSheet.write(to: arguments[index + 1])
       return
+    }
+    if let index = arguments.firstIndex(of: "--render-pairing"), arguments.count > index + 1 {
+      let pairing = PeerPairing.generate(name: Host.current().localizedName ?? "")
+      let drawn = MainActor.assumeIsolated { () -> Bool in
+        let renderer = ImageRenderer(content: PairingSheet(pairing: pairing) {}.background(Color(nsColor: .windowBackgroundColor)))
+        renderer.scale = 2
+        guard let image = renderer.cgImage else { return false }
+        let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+        return (try? png?.write(to: URL(fileURLWithPath: arguments[index + 1]))) != nil
+      }
+      print(drawn ? pairing.code : "the pairing sheet couldn't be drawn")
+      exit(drawn ? 0 : 1)
     }
     if arguments.contains("--install") || arguments.contains("--uninstall") {
       let result = arguments.contains("--install") ? Helper.install() : Helper.uninstall()
