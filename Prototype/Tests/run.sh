@@ -7,7 +7,8 @@
 # the stand-in as an iPhone from before multiplexing and pairing, and once with the link told
 # not to multiplex. Then the stand-in changes from the old build to the paired one under a link
 # that keeps running. Before all that: the UDP translation, the multiplexer and the pairing on
-# their own, and what the helper and its scripts decide (helper_test.sh, pairing_test.sh).
+# their own, what the link does about a better path to the iPhone (LinksChecks.swift), and what
+# the helper and its scripts decide (helper_test.sh, pairing_test.sh).
 #
 #   Prototype/Tests/run.sh [first burst's size, 100 by default]
 #
@@ -35,12 +36,14 @@ SHARED=("$ROOT/iOS/App/PeerPairing.swift" "$ROOT/iOS/App/PeerTransport.swift" "$
 "${SWIFT[@]}" -parse-as-library -o translation-checks "$HERE/TranslationChecks.swift" "$ROOT/Prototype/MacLink/DatagramTranslation.swift"
 "${SWIFT[@]}" -parse-as-library -o mux-checks "$HERE/MuxChecks.swift" "$ROOT/iOS/App/PeerMux.swift"
 "${SWIFT[@]}" -parse-as-library -o pairing-checks "$HERE/PairingChecks.swift" "$ROOT/iOS/App/PeerPairing.swift" "$ROOT/iOS/App/PeerTransport.swift"
+"${SWIFT[@]}" -parse-as-library -o links-checks "$HERE/LinksChecks.swift" "$ROOT/Prototype/MacLink/PhoneLinks.swift" "${SHARED[@]}" "$ROOT/ProxyCore/Sources/ByteStream.swift"
 # The menu bar app, as build-app.sh builds it, to look at what Pair iPhone… shows.
 "${SWIFT[@]}" -parse-as-library -o nothering-link-app "$ROOT/Prototype/MacApp/Monitor.swift" "$ROOT/iOS/App/PeerPairing.swift"
 
 ./translation-checks
 ./mux-checks
 ./pairing-checks
+./links-checks
 "$HERE/helper_test.sh"
 "$HERE/pairing_test.sh"
 # The app draws its pairing sheet for a pairing made up for this, which is then read off the

@@ -174,14 +174,18 @@ browser.start(queue: queue)
 /// advertising the same, and otherwise with the likeliest of those its advertisement allows. `missed` connections in a row
 /// that didn't come up move it on to the iPhone's next key, if it has another, two tries each:
 /// an iPhone that is merely out of reach for a moment shouldn't cost a try with the wrong key.
-func connectToPhone(missed: Int) -> (connection: NWConnection, key: String)? {
+///
+/// `byCable` asks for one that goes by the cable only, which the link tries when the system
+/// says a connection on the radio has a better path. Nil when the setting says wireless only.
+func connectToPhone(missed: Int, byCable: Bool) -> (connection: NWConnection, key: String)? {
+  if byCable, via == "wireless" { return nil }
   guard let phone = phones.first ?? (Date().timeIntervalSince(lastSeen) < grace ? lastPhone : nil) else { return nil }
   var order = phone.keys
   if let settled = settledKey.flatMap(order.firstIndex) {
     order.insert(order.remove(at: settled), at: 0)
   }
   let key = keys[order[(missed / 2) % order.count]]
-  let parameters = PeerTransport.parameters(keys: [key], wirelessOnly: via == "wireless", cableOnly: via == "cable")
+  let parameters = PeerTransport.parameters(keys: [key], wirelessOnly: via == "wireless", cableOnly: via == "cable" || byCable)
   return (NWConnection(to: phone.endpoint, using: parameters), key.label)
 }
 
@@ -205,6 +209,9 @@ let watch = PhoneWatch(queue: queue, open: links.open, onEvent: { event in
   phoneStopped = true
   lastAnswered = .distantPast
 })
+// The event stream never ends by itself, so it would keep a connection on the radio open for as
+// long as the link is in use: once the link has moved to the cable, it is opened again there.
+links.onMoved = { watch.reopen() }
 
 // Serve it on loopback only.
 func accept(_ fd: Int32) {

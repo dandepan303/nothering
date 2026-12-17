@@ -43,6 +43,15 @@ final class PhoneWatch {
     }
   }
 
+  /// Opens the stream again at once, on whatever connection the link gives it now: after the
+  /// link has moved to another path.
+  func reopen() {
+    guard wanted else { return }
+    retry?.cancel()
+    drop()
+    ask()
+  }
+
   private func ask() {
     guard wanted, side == nil, request == nil else { return }
     // The answer can come before `open` returns, when a shared connection is there already.
