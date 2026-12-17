@@ -73,6 +73,11 @@ async def presence(tcp_port):
     """The iPhone's app takes a Mac for gone when nothing new came from it for 15 seconds, and
     stops the proxy. It used to go by new connections; a multiplexed one stays open, so each
     stream has to count as a connection did. The helper's check every 9 seconds is such a stream."""
+    # The bursts left connections that close once they have been idle for 3 seconds, which is
+    # about when the count below was taken: they are waited out, so that it only changes if
+    # the greeting changes it.
+    if MULTIPLEXED:
+        await until(lambda s: s["links"] <= 1, 8)
     await asyncio.wait_for(fetch(tcp_port, b"here"), 10)
     await asyncio.sleep(2.5)
     before = phone()
