@@ -42,9 +42,10 @@ account. It browses for the service, connects with the same parameters, and serv
 proxy on a local SOCKS5 port. In Nothering proper this would be a transport in `PhoneLink` next
 to USB and hotspot.
 
-- `main.swift`: finding the iPhone, and the state file.
+- `main.swift`: finding the iPhone, the state file, and starting over after the Mac has slept.
 - `PhoneLinks.swift`: the connections to the iPhone. With an iPhone that multiplexes, up to four
   that stay open and carry every session as a stream; with one that doesn't, one per session.
+  Also when they move from the radio to the cable (see "A better path, and waking" below).
 - `Session.swift`: one client and its stream (or connection) to the iPhone. TCP `CONNECT` is
   passed straight on; `UDP ASSOCIATE` is translated to the proxy's framed-UDP command (`0x83`),
   with a limit on how much may wait to be sent. It also decides what the end of a stream means
@@ -179,9 +180,8 @@ bursts queue. Now they are streams inside a few connections that stay open.
   keeps one open while the link is in use, so an unused link keeps the radio no busier than
   it did. One that fails resets its streams, and the next session opens a new one. When a
   session's greeting goes unanswered for 10 seconds and nothing else has arrived on its
-  connection, the iPhone has gone silent: that connection, and every other that was as quiet,
-  is dropped rather than waited on. One that the system says has a better path (the cable,
-  once it is plugged in) is given up when its streams have ended.
+  connection, the iPhone has gone silent: that connection, and every other that was as quiet
+  and goes the same way (the radio, or the cable), is dropped rather than waited on.
 - **Presence.** The iPhone's app takes a Mac for gone when no new connection came for 15 seconds.
   With connections that stay open, each new stream counts as one did: over the radio as the
   wireless Mac, over the cable as a USB client. The helper's check every 9 seconds is a session
@@ -189,6 +189,51 @@ bursts queue. Now they are streams inside a few connections that stay open.
 
 `PeerMux` knows no network: bytes go in through `receive` and come out of a closure, so
 `Tests/MuxChecks.swift` wires two of them back to back in memory.
+
+### A better path, and waking
+
+Two things that two days of use showed (the interface on for about two and a half hours, and
+turned off six times for an iPhone that "stopped answering", none of them a failure in the
+middle of use with nothing else going on).
+
+- **A better path.** When an iPhone is plugged in, the system tells every connection on the
+  radio that there is a better path, within a minute, and it says the same to a connection that
+  is on the cable already when the Mac's own networks change. The link used to take its word:
+  the connection took no more streams and closed when the ones it had were over, and the next
+  session made a new connection, wherever that led. On Dec 14 it let three go at once, the
+  sessions after that went unanswered for 10 seconds, and all four connections were dropped as
+  silent, the three that had been working among them.
+
+  Now nothing that works is given up for a path that hasn't been shown to. Told of a better
+  path for a connection on the radio, the link brings up one more connection, by the cable
+  only, beside the ones it has. Only once the iPhone has answered on it (the TLS handshake and
+  the greeting) do the connections on the radio stop taking streams, and each closes when the
+  streams it has have ended, so nothing that is open is cut. The link's own event stream, which
+  never ends, is opened again on the cable. If the iPhone doesn't answer by the cable within 10
+  seconds, nothing changes, the log says so once, and the cable is tried again every half
+  minute for as long as the system says there is a better path. If the cable's connection
+  fails or goes silent later (the cable is pulled), the radio's connections that are still
+  open take streams again. A connection on the cable isn't moved anywhere, and with "Connect
+  iPhone via" set to Wireless the cable isn't tried.
+
+  Taking the let-go out altogether would have been less code, but a link in use never runs out
+  of streams (its event stream alone keeps a connection open), so it would have stayed on the
+  radio for as long as it was used after the iPhone was plugged in.
+- **Waking.** The iPhone gives up on a connection it hears nothing on in about 20 seconds (its
+  keepalive), and nothing tells the Mac, which wakes to connections that lead nowhere. Each was
+  found out by a session that went unanswered on it for 10 seconds,
+  and the helper took the silence for the iPhone being gone: the interface went off two
+  seconds after the lid was opened and came back ten seconds later, and three more times in
+  wakes with the screen dark that lasted 2 to 11 seconds.
+
+  Now the link notices that the Mac has slept (the clock that runs through sleep has moved
+  further than the one that stops for it), and after 20 seconds or more of it drops every
+  session and connection at once. If it was in use when the Mac went to sleep, it connects
+  again without waiting to be asked, by opening its event stream, and keeps trying for half a
+  minute. The helper, for 15 seconds after the Mac wakes (`kern.waketime`, which counts wakes
+  with the screen dark), doesn't count an unanswered ask against the iPhone, and forgets what
+  went unanswered before the sleep. An iPhone that is really gone turns the interface off
+  about 20 to 30 seconds after the wake.
 
 ### Figures
 
@@ -243,7 +288,8 @@ Mac under a service type of its own, so it never meets a real iPhone or an insta
 them as the apps are paired (a key made as the Mac app makes it, read back from its code as the
 iPhone app reads it), and sends TCP, UDP and bursts of up to 1000 connections through them, 8 MB
 each way past a reader that stalls, ends streams from either side, cuts the connections between
-them mid-burst, stops the stand-in answering, restarts its listener, and switches its proxy off.
+them mid-burst, stops the stand-in answering, plays a wake from sleep (a signal to the link,
+since nothing here can put the Mac to sleep), restarts its listener, and switches its proxy off.
 It does that three times: with both ends multiplexing; with the stand-in as an iPhone from before
 multiplexing and pairing, and a link that holds a pairing above the old secret; and with the link
 told not to multiplex. Then the stand-in changes from the old build to the paired one, and back,
@@ -252,9 +298,13 @@ under a link that keeps running.
 Before that it runs, without any network: the multiplexer's own checks (`Tests/MuxChecks.swift`);
 the pairing's (`Tests/PairingChecks.swift`: the code made, read back, and refused when damaged or
 of another version; keys and IDs; which key a Mac tries with which iPhone; TLS handshakes between
-the two ends of a pairing, and against the wrong key); the UDP translation's;
-`Tests/helper_test.sh`, which plays a script of networks coming and going at `helper.sh` and
-checks what it decides; and `Tests/pairing_test.sh`, which runs `pair.sh`, `install.sh` and the
+the two ends of a pairing, and against the wrong key); the UDP translation's; the link's
+connections' (`Tests/LinksChecks.swift`: the iPhone's end played on two loopback ports, one
+counted as the radio and one as the cable, to see what the link does when it is told of a
+better path and the cable answers, never answers, answers and goes silent, or is pulled, and
+what it drops after a sleep); `Tests/helper_test.sh`, which plays a script of networks coming
+and going, and of the Mac sleeping and waking, at `helper.sh` and checks what it decides; and
+`Tests/pairing_test.sh`, which runs `pair.sh`, `install.sh` and the
 helper's tidying on key files in a temporary folder. It also has the Mac app draw what Pair
 iPhone… shows, and reads the code back off the picture with the system's barcode reader.
 
@@ -269,7 +319,8 @@ itself, the rest of `Prototype/` wraps it:
   addresses are refused rather than sent to the iPhone) and publishes a network service so macOS
   sees a network (see #67 for why that is needed). While the interface is on, it goes by when the
   link last heard from the iPhone, and turns the interface off only once nothing has come from it
-  for 12 seconds and it doesn't answer when asked. `tun` does the switching;
+  for 12 seconds and it doesn't answer when asked, which doesn't count in the first 15 seconds
+  after the Mac wakes (see "A better path, and waking"). `tun` does the switching;
   `install.sh` and `uninstall.sh` put the helper in `/usr/local/libexec/nothering-tun` and take it out.
 - `Helper/pair.sh` puts a new pairing's key in the helper's key file (see "Pairing").
 - `MacApp/Monitor.swift`: "Nothering Link", a menu bar app that shows which link carries the Mac's
@@ -300,6 +351,10 @@ Tested on an iPhone 17 Pro and macOS 27.2.1.
   connections, while the Mac's own Wi-Fi went from 68 to 61 Mbps and its ping to the router from
   15 to 17 ms during a download. That is what "Use iPhone even on Wi-Fi" relies on.
 - With the iPhone plugged in, the link takes the cable unless "Connect iPhone via" says Wireless.
+  Not at once every time: on Dec 16, with the cable in, 7 of 9 new connections came up on
+  `awdl0` (whichever of the iPhone's addresses answers first carries the connection). Such a
+  connection is told of a better path, and the link then moves to the cable (see "A better
+  path, and waking").
 - Finding the iPhone from cold took up to about 40 seconds. Browsing all the time avoids that;
   with a Wi-Fi network joined it cost about 7 ms of average ping to the router.
 - While the iPhone is plugged in, Bonjour reaches it over the cable's network interface, not
@@ -351,8 +406,18 @@ Tested on an iPhone 17 Pro and macOS 27.2.1.
   runs the iPhone's own `PeerLink`, `PeerMux` and `ProxyServer`, over loopback. Over the radio:
   how bursts, long downloads and UDP behave with streams sharing a connection that loses packets,
   and whether four connections is the right number.
-- Giving up a connection for a better path (the cable being plugged in while the link is on the
-  radio): it relies on Network.framework reporting one, which nothing here could provoke.
+- Moving to the cable when the iPhone is plugged in while the link is on the radio. That
+  Network.framework reports a better path then is seen in the system log of the installed
+  link: on Dec 16 each of its connections on `awdl0` was told within 5 to 65 seconds of coming
+  up, and so was one on the cable's interface two seconds after the Mac's networks changed. And
+  a connection with the parameters the link uses for "by the cable only" reached the iPhone's
+  listener in 20 ms, as far as plain TCP goes (the key is root's). The move itself has only
+  run against the stand-in (`Tests/LinksChecks.swift`), where a port stands for the cable.
+- A real wake. The link's part is played by a signal and the helper's by a script; this Mac
+  was not put to sleep, which would have cut the session doing the work. To be seen in
+  `/var/log/nothering-tun.log` after the lid has been closed for a minute with the interface
+  on: "the Mac was asleep for … seconds: dropping … and connecting again", perhaps "the Mac
+  woke: the iPhone gets 15 seconds to answer again", and no "iPhone stopped answering".
 - A Mac counted as present by its streams over the radio. The stand-in is reached over loopback,
   which it takes for the cable, so what is checked is the cable's case: a greeting alone, on a
   connection that was already open, counts as a new USB client. On a real iPhone, with "Keep
