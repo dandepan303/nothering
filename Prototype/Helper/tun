@@ -39,6 +39,12 @@ PAUSE="/Users/Shared/nothering-tun.auto-off"
 # seconds on its first visit before falling back.
 QUIC="/Users/Shared/nothering-tun.no-quic"
 QUICF="/var/run/nothering-tun.quic"
+# Tailscale on macOS ignores every utun interface when it decides whether the Mac has a network
+# (net/netmon isInterestingInterface), so with only this TUN it sat at "Starting" for good. A fake
+# Ethernet interface holding a documentation address (192.0.2.1, never routed) is enough for it:
+# nothing goes through it, and Tailscale's traffic still follows the routes into the TUN.
+FETH="feth2710"
+FETHIP="192.0.2.1"
 SBPAT="^[^ ]*/sing-box run -c [^ ]*nothering-tun/config[^ ]*[.]json"
 
 LINKPAT="^$DIR/nothering-p2p-link --secret-file"
@@ -105,6 +111,7 @@ SC
 down() {
   if [ -f "$WPIDF" ]; then kill "$(cat "$WPIDF")" 2>/dev/null; rm -f "$WPIDF"; fi
   remove_keys
+  ifconfig "$FETH" destroy 2>/dev/null
   if [ -f "$PIDF" ]; then kill "$(cat "$PIDF")" 2>/dev/null; rm -f "$PIDF"; fi
   rm -f "$QUICF"
   pkill -f "$SBPAT" 2>/dev/null
@@ -175,6 +182,11 @@ close
 SC
   dscacheutil -flushcache 2>/dev/null
   killall -HUP mDNSResponder 2>/dev/null
+
+  # For Tailscale (see FETH above). Not having it only costs Tailscale, so a failure is just logged.
+  ifconfig "$FETH" destroy 2>/dev/null
+  ifconfig "$FETH" create 2>>"$LOG" && ifconfig "$FETH" inet "$FETHIP/32" up 2>>"$LOG" \
+    || echo "[$(date '+%T')] couldn't add $FETH: Tailscale will wait for a network" >> "$LOG"
 
   # Stop by itself if sing-box dies or the link goes away, so the Mac never points at nothing.
   bash -c '

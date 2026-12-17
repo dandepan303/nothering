@@ -355,6 +355,15 @@ Tested on an iPhone 17 Pro and macOS 27.2.1.
   `awdl0` (whichever of the iPhone's addresses answers first carries the connection). Such a
   connection is told of a better path, and the link then moves to the cable (see "A better
   path, and waking").
+- Tailscale works over the link from 2.0.2 on. Its macOS app ignores every `utun` interface when
+  it decides whether the Mac has a network (`isInterestingInterface` in Tailscale's
+  `net/netmon/netmon_darwin.go`), so with only the TUN it logged `link state: ... v4=false
+  v6=false`, kept its control connection paused and stayed at "Starting" (Dec 17). While the TUN
+  is on, `tun` now also adds `feth2710`, a fake Ethernet interface holding 192.0.2.1 (a
+  documentation address that is never routed); nothing is sent through it, and Tailscale's own
+  traffic still goes into the TUN. Leave Tailscale's exit node off over the link: Tailscale finds
+  no default gateway here to bind its traffic to, so with an exit node its own packets would be
+  routed into its own tunnel.
 - Finding the iPhone from cold took up to about 40 seconds. Browsing all the time avoids that;
   with a Wi-Fi network joined it cost about 7 ms of average ping to the router.
 - While the iPhone is plugged in, Bonjour reaches it over the cable's network interface, not
