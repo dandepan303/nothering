@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end checks for the Mac link tool, against the stand-in for the iPhone. Run by run.sh.
 
-  link_test.py LINK_PORT STATE_FILE PHONE_PID [BURST] [MODE] [PHONE_STATUS_FILE] [KEY]
+  link_test.py LINK_PORT STATE_FILE PHONE_PID [BURST] [MODE] [PHONE_STATUS_FILE] [KEY] [LINK_PID]
 
 MODE says what the two ends are, and so what to expect of them:
 
@@ -10,7 +10,8 @@ MODE says what the two ends are, and so what to expect of them:
   no-multiplexing  the link is told not to multiplex: a connection each
 
 KEY is the key the stand-in is expected to answer to: a pairing's ID, or "old" for the secret
-from before pairing.
+from before pairing. LINK_PID is the link's process, which is told to act as it does when the
+Mac wakes.
 
 Everything stays on this Mac: the stand-in's proxy connects to servers this script runs.
 """
@@ -23,6 +24,7 @@ MULTIPLEXED = MODE == "multiplexed"
 # What the stand-in's side counts (see FakePhone): what the iPhone app goes by.
 PHONE_STATUS = sys.argv[6] if len(sys.argv) > 6 else None
 KEY = sys.argv[7] if len(sys.argv) > 7 else None
+LINK_PID = int(sys.argv[8]) if len(sys.argv) > 8 else None
 LOOPBACK = socket.inet_aton("127.0.0.1")
 failures = []
 figures = {}
@@ -85,6 +87,42 @@ async def presence(tcp_port):
               f"presence: a greeting alone, on a connection that was already open, counts the Mac as there ({phone()})")
     else:
         check(arrived, f"presence: a greeting alone counts the Mac as there ({phone()})")
+
+
+async def woke(tcp_port):
+    """The Mac wakes from a sleep long enough to have cost it every connection to the iPhone,
+    which nothing here can bring about: a signal has the link do what it does then. It drops
+    what it holds, and connects again without waiting for a client to ask."""
+    async def hold(reader, writer):
+        await reader.read()
+        writer.close()
+    server = await asyncio.start_server(hold, "127.0.0.1", 0)
+    reader, writer = await connect(server.sockets[0].getsockname()[1])
+    check(await until(lambda s: s["active"] == 1 and s["watching"], 3), "woke: a session is open, and the event stream")
+    served = phone()["total"] if PHONE_STATUS else None
+    os.kill(LINK_PID, signal.SIGUSR1)
+    started = time.monotonic()
+    try:
+        closed = await asyncio.wait_for(reader.read(), 3) == b""
+    except ConnectionError:
+        closed = True
+    except asyncio.TimeoutError:
+        closed = False
+    check(closed, f"woke: a session that was open across the sleep is closed at once ({time.monotonic() - started:.2f}s)")
+    writer.close()
+    server.close()
+    if MULTIPLEXED:
+        check(await until(lambda s: s["active"] == 0 and s["watching"] and s["links"] == 1 and s["streams"] == 1, 4),
+              f"woke: the link has connected again by itself: one connection, carrying its event stream ({state()})")
+    else:
+        check(await until(lambda s: s["active"] == 0 and s["watching"], 4), f"woke: the link has opened its event stream again by itself ({state()})")
+    if PHONE_STATUS:
+        check(await until(lambda p: p["total"] > served, 3, phone), "woke: which the iPhone's side took as a new session, with no client asking")
+    try:
+        await asyncio.wait_for(fetch(tcp_port, b"awake"), 10)
+        check(True, "woke: the next session goes through")
+    except Exception as error:
+        check(False, f"woke: the next session goes through ({error!r})")
 
 
 async def greet():
@@ -391,6 +429,8 @@ async def main():
         # The link's own event stream is a session on the stand-in's side for as long as it is open.
         check(await until(lambda p: p["active"] <= 1, 10, phone), f"state: nothing is left open on the iPhone's side either ({phone()})")
         await presence(tcp_port)
+    if LINK_PID:
+        await woke(tcp_port)
     if MULTIPLEXED:
         check(1 < most["links"] <= 4, f"state: the bursts were spread over more than one connection, and no more than 4 ({most['links']})")
         check(most["streams"] > 100, f"state: hundreds of streams were open at once ({most['streams']})")

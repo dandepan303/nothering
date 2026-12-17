@@ -44,7 +44,7 @@ final class PhoneWatch {
   }
 
   /// Opens the stream again at once, on whatever connection the link gives it now: after the
-  /// link has moved to another path.
+  /// link has moved to another path, or dropped the connections it had.
   func reopen() {
     guard wanted else { return }
     retry?.cancel()

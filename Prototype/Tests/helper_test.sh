@@ -1,7 +1,8 @@
 #!/bin/bash
 # Checks what the helper decides, without root, an iPhone or sing-box: helper.sh runs here with
-# its files in a temporary folder, a stand-in for `tun`, and the network, the iPhone's answers and
-# the link's "last heard from" played from a script, one step for each of the helper's polls.
+# its files in a temporary folder, a stand-in for `tun`, and the network, the iPhone's answers,
+# the link's "last heard from" and the Mac's sleep played from a script, one step for each of
+# the helper's polls.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -24,19 +25,35 @@ phone_answers() { [ -e "$T/answers" ]; }
 link_start() { :; }
 link_stop() { :; }
 heard() { echo "{\"answered\":$(($(date +%s) - $1)).5}" > "$STATE"; }
+# When the Mac last woke: long ago, until a step says it just did.
+wake=0
+woke_at() { echo "$wake"; }
 step=0
+quiet=8   # how long ago the link last heard from the iPhone, in seconds
 sleep() {
   step=$((step + 1))
   case $step in
     2)  log "-- the link is busy: asks go unanswered, but the iPhone was heard from 8 seconds ago"; rm -f "$T/answers" ;;
-    9)  log "-- the iPhone is gone: nothing heard for a minute"; heard 60; return ;;
-    12) log "-- Wi-Fi joins, and the iPhone is back"; touch "$T/network" "$T/answers" ;;
-    13) log "-- use the iPhone even on Wi-Fi is switched on"; touch "$PREFER" ;;
-    17) log "-- QUIC is refused"; touch "$QUIC" ;;
-    21) log "-- use the iPhone even on Wi-Fi is switched off"; rm -f "$PREFER" ;;
-    23) exit 0 ;;
+    9)  log "-- the iPhone is gone: nothing heard for a minute"; quiet=60 ;;
+    12) log "-- the iPhone is back"; touch "$T/answers"; quiet=8 ;;
+    # A wake: the interface stays on while the link reaches the iPhone again, and what went
+    # unanswered before the Mac slept doesn't count.
+    14) log "-- the Mac goes to sleep on an ask that went unanswered"; rm -f "$T/answers"; quiet=60 ;;
+    15) log "-- it wakes six minutes later: every connection is gone, and the iPhone isn't reached yet"; wake=$(date +%s); quiet=360 ;;
+    18) log "-- the link has reached the iPhone again"; touch "$T/answers"; quiet=1 ;;
+    # A wake with the screen dark lasts a few seconds, too short to reach the iPhone in.
+    19) log "-- the Mac wakes with its screen dark, and sleeps again before the iPhone answers"; rm -f "$T/answers"; wake=$(($(date +%s) + 1)); quiet=900 ;;
+    21) log "-- it wakes again, and the iPhone answers"; touch "$T/answers"; wake=$(($(date +%s) + 2)) ;;
+    # A wake doesn't hide an iPhone that is gone: it only gets a while longer.
+    22) log "-- the Mac wakes, and the iPhone is gone"; rm -f "$T/answers"; wake=$(($(date +%s) + 3)) ;;
+    24) log "-- it has been awake for 20 seconds, and the iPhone still doesn't answer"; wake=$((wake - 20)) ;;
+    27) log "-- Wi-Fi joins, and the iPhone is back"; touch "$T/network" "$T/answers"; quiet=8 ;;
+    28) log "-- use the iPhone even on Wi-Fi is switched on"; touch "$PREFER" ;;
+    32) log "-- QUIC is refused"; touch "$QUIC" ;;
+    36) log "-- use the iPhone even on Wi-Fi is switched off"; rm -f "$PREFER" ;;
+    38) exit 0 ;;
   esac
-  if [ $step -ge 9 ] && [ $step -lt 12 ]; then heard 60; else heard 8; fi
+  heard $quiet
 }
 touch "$T/answers"; heard 1
 PLAY
@@ -53,6 +70,19 @@ expected=(
   "no network and the iPhone answers: turning on"
   "-- the link is busy"
   "-- the iPhone is gone"
+  "iPhone stopped answering: turning off"
+  "-- the iPhone is back"
+  "no network and the iPhone answers: turning on"
+  "-- the Mac goes to sleep on an ask that went unanswered"
+  "-- it wakes six minutes later"
+  "the Mac woke: the iPhone gets 15 seconds to answer again"
+  "-- the link has reached the iPhone again"
+  "-- the Mac wakes with its screen dark"
+  "the Mac woke: the iPhone gets 15 seconds to answer again"
+  "-- it wakes again"
+  "-- the Mac wakes"
+  "the Mac woke: the iPhone gets 15 seconds to answer again"
+  "-- it has been awake for 20 seconds"
   "iPhone stopped answering: turning off"
   "-- Wi-Fi joins"
   "-- use the iPhone even on Wi-Fi is switched on"

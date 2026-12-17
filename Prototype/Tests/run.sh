@@ -2,13 +2,14 @@
 # Checks the Mac side without an iPhone. Builds the link tool and a stand-in for the iPhone app
 # (the same proxy and peer link, run on this Mac), pairs them as the apps do (a new key, read
 # back from the code the Mac shows), then sends TCP, UDP and bursts of connections through them,
-# ends streams from either side, cuts and silences the connections between them, restarts the
-# stand-in's listener, and switches its proxy off: once with both ends multiplexing, once with
-# the stand-in as an iPhone from before multiplexing and pairing, and once with the link told
-# not to multiplex. Then the stand-in changes from the old build to the paired one under a link
-# that keeps running. Before all that: the UDP translation, the multiplexer and the pairing on
-# their own, what the link does about a better path to the iPhone (LinksChecks.swift), and what
-# the helper and its scripts decide (helper_test.sh, pairing_test.sh).
+# ends streams from either side, cuts and silences the connections between them, plays a wake
+# from sleep, restarts the stand-in's listener, and switches its proxy off: once with both ends
+# multiplexing, once with the stand-in as an iPhone from before multiplexing and pairing, and
+# once with the link told not to multiplex. Then the stand-in changes from the old build to the
+# paired one under a link that keeps running. Before all that: the UDP translation, the
+# multiplexer and the pairing on their own, what the link does about a better path to the
+# iPhone and after a sleep (LinksChecks.swift), and what the helper and its scripts decide
+# (helper_test.sh, pairing_test.sh).
 #
 #   Prototype/Tests/run.sh [first burst's size, 100 by default]
 #
@@ -96,7 +97,7 @@ round() { # <mode> <phone flags> <key file> <link flags> <key>
   start_phone "$mode" $2
   # shellcheck disable=SC2086
   start_link "$mode" "$3" $4
-  python3 "$HERE/link_test.py" "$LINK_PORT" "$OUT/state.json" "$PHONE" "$BURST" "$mode" "$OUT/phone.json" "$5" || failed=1
+  python3 "$HERE/link_test.py" "$LINK_PORT" "$OUT/state.json" "$PHONE" "$BURST" "$mode" "$OUT/phone.json" "$5" "$LINK" || failed=1
   stop PHONE; stop LINK
   return $failed
 }

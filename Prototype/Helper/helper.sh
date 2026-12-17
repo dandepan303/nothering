@@ -19,6 +19,8 @@ NOSTANDBY="/Users/Shared/nothering-link.standby-off"
 PREFER="/Users/Shared/nothering-tun.prefer-phone"
 QUIC="/Users/Shared/nothering-tun.no-quic"
 QUICF="/var/run/nothering-tun.quic"
+# How long the link gets to reach the iPhone again after the Mac wakes, in seconds.
+WAKING=15
 
 log() { echo "[$(date '+%F %T')] helper: $*" >> "$LOG"; }
 
@@ -57,6 +59,14 @@ heard_ago() {
   at=$(plutil -extract answered raw -o - "$STATE" 2>/dev/null) || { echo 9999; return; }
   at=${at%%.*}
   case "$at" in "" | 0 | *[!0-9]*) echo 9999 ;; *) echo $(($(date +%s) - at)) ;; esac
+}
+
+# When the Mac last woke from sleep, in seconds since 1970, as the system says. A wake with the
+# screen dark counts: the helper runs in those too. 0 when it hasn't slept since it started up.
+woke_at() {
+  local at
+  at=$(sysctl -n kern.waketime 2>/dev/null | sed -n 's/^{ sec = \([0-9][0-9]*\),.*/\1/p')
+  echo "${at:-0}"
 }
 
 # Past 2 MB the log's last part moves to .old and it starts over. Emptied in place, not replaced:
@@ -112,6 +122,7 @@ link_stop
 ready=0     # polls in a row that the iPhone answered while the interface is off
 missed=0    # times in a row that it didn't while the interface is on
 asked=0     # when it was last asked, in seconds since the helper started
+woke=0      # the wake that was last said to be waited on
 polls=0
 while :; do
   polls=$((polls + 1))
@@ -155,14 +166,28 @@ while :; do
     # 15 seconds to have left. An unanswered ask counts against it only once nothing has come
     # from it for 12 seconds: a busy link answers a new connection late, and turning the
     # interface off for that cut every connection that was working.
+    # Nor does it count while the Mac has only just woken. Every connection to the iPhone went
+    # while it slept, the radio has to find the iPhone again, and the link, which drops what it
+    # held and connects again, needs a moment for that: the interface used to go off two
+    # seconds after the lid was opened, and come back on ten seconds later. What was missed
+    # before the Mac slept says nothing either.
     if [ "$(heard_ago)" -le 6 ] && [ $((SECONDS - asked)) -lt 9 ]; then
       missed=0
     else
       asked=$SECONDS
       if phone_answers; then
         missed=0
-      elif [ "$(heard_ago)" -gt 12 ]; then
-        missed=$((missed + 1))
+      else
+        at=$(woke_at)
+        if [ $(($(date +%s) - at)) -lt "$WAKING" ]; then
+          missed=0
+          if [ "$at" != "$woke" ]; then
+            woke=$at
+            log "the Mac woke: the iPhone gets $WAKING seconds to answer again"
+          fi
+        elif [ "$(heard_ago)" -gt 12 ]; then
+          missed=$((missed + 1))
+        fi
       fi
     fi
     if [ "$missed" -ge 2 ]; then

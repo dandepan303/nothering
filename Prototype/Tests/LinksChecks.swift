@@ -2,7 +2,7 @@ import Foundation
 import Network
 
 // Checks for PhoneLinks, run by Tests/run.sh: what the link does when the system says there is
-// a better path to the iPhone.
+// a better path to the iPhone, and when the Mac has been asleep.
 //
 // The iPhone's end is played here, on loopback, over plain TCP: nothing is advertised and
 // nothing is looked up. It listens on two ports. A connection to the first counts as one over
@@ -352,6 +352,38 @@ func noCableNoMove() {
   check(third?.echoes("more") ?? false, "with new streams too")
 }
 
+// MARK: - Waking
+
+/// The Mac was asleep: everything is dropped at once, and the next session gets a new connection.
+func everythingIsDroppedAfterASleep() {
+  let world = World()
+  guard let first = Session.open(world), let second = Session.open(world) else { return check(false, "sessions get streams") }
+  check(first.echoes("one") && second.echoes("two"), "two sessions share a connection")
+
+  world.on { world.links.dropAll() }
+  check(world.on { world.links.connectionCount } == 0 && world.on { world.links.streamCount } == 0, "after a sleep the link holds nothing")
+  check(first.isCut() && second.isCut(), "its sessions' streams fail at once")
+  check(world.wait { world.radio.open.isEmpty }, "and the iPhone's end sees the connection close")
+  let third = Session.open(world)
+  check(third?.echoes("three") ?? false, "the next session gets a stream")
+  check(world.on { world.radio.arrived } == 2, "on a new connection")
+
+  // A session that was waiting for a connection which hadn't come up is told there is none.
+  world.on {
+    world.links.dropAll()
+    world.radio.manner = .silent
+  }
+  let waiting = Session(world)
+  check(world.wait { world.radio.arrived == 3 } && !world.on { waiting.isAnswered }, "a session waits for a connection that is coming up")
+  world.on {
+    world.links.dropAll()
+    world.radio.manner = .answers
+  }
+  check(world.on { waiting.isAnswered && waiting.way == nil }, "and is told at once that it won't")
+  let fourth = Session.open(world)
+  check(fourth?.echoes("four") ?? false, "the session after it gets a stream, on a connection made afresh")
+}
+
 @main
 enum Checks {
   static func main() {
@@ -370,6 +402,7 @@ enum Checks {
       theLinkMovesOnceTheCableAnswers()
       aCableThatIsPulledGivesTheRadioBack()
       noCableNoMove()
+      everythingIsDroppedAfterASleep()
       done.wait()
       print(failures == 0 ? "links: ok (\(checks) checks)" : "links: \(failures) of \(checks) failed")
       exit(failures == 0 ? 0 : 1)

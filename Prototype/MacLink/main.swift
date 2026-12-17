@@ -289,6 +289,57 @@ viaTimer.setEventHandler {
 }
 viaTimer.resume()
 
+// A Mac that was asleep comes back to connections that lead nowhere: the iPhone gives up on a
+// connection it hears nothing on in about 20 seconds (its keepalive: three probes 5 seconds
+// apart, after 5 idle), and nothing tells the Mac. Left alone, each connection was found out
+// by a session that went unanswered on it for 10 seconds, and the helper, which asks through
+// the link, took the silence for the iPhone being gone. So after a sleep that long everything
+// is dropped at once, and if the link was in use when the Mac went to sleep, it connects again
+// without waiting to be asked: the event stream is opened, as it is for a client.
+
+/// How long the Mac has been asleep since it started up, in seconds: the clock that runs
+/// through sleep, less the one that stops for it.
+func timeAsleep() -> TimeInterval {
+  let throughSleep = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+  let awake = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+  return throughSleep > awake ? TimeInterval(throughSleep - awake) / 1e9 : 0
+}
+
+/// A sleep this long has cost every connection to the iPhone. After a shorter one they may
+/// have come through, and are left to show it.
+let sleepThatDrops: TimeInterval = 20
+
+func woke(after asleep: TimeInterval) {
+  let wasInUse = Date().timeIntervalSince(lastClient) - asleep < watchLinger
+  guard wasInUse || !pipes.isEmpty || links.connectionCount > 0 else { return }
+  log("the Mac was asleep for \(Int(asleep)) seconds: dropping \(pipes.count) session(s) and \(links.connectionCount) connection(s)\(wasInUse ? ", and connecting again" : "")")
+  for pipe in Array(pipes.values) {
+    pipe.close()
+  }
+  links.dropAll()
+  guard wasInUse else { return }
+  lastClient = Date()
+  // If the event stream was wanted, what it holds is gone; if not, it is wanted now.
+  watch.reopen()
+  watch.want(true)
+}
+
+var asleepBefore = timeAsleep()
+let wakeTimer = DispatchSource.makeTimerSource(queue: queue)
+wakeTimer.schedule(deadline: .now() + 1, repeating: 1)
+wakeTimer.setEventHandler {
+  let asleep = timeAsleep()
+  if asleep - asleepBefore >= sleepThatDrops { woke(after: asleep - asleepBefore) }
+  asleepBefore = asleep
+}
+wakeTimer.resume()
+
+// The tests can't put the Mac to sleep: this signal plays a wake.
+signal(SIGUSR1, SIG_IGN)
+let wakePlayed = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: queue)
+wakePlayed.setEventHandler { woke(after: 0) }
+wakePlayed.resume()
+
 // Keep the event stream while clients are coming, and for half a minute after the last one.
 let watchTimer = DispatchSource.makeTimerSource(queue: queue)
 watchTimer.schedule(deadline: .now() + 1, repeating: 1)

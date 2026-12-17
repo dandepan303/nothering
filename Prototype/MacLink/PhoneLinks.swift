@@ -191,6 +191,29 @@ final class PhoneLinks {
     }
   }
 
+  /// The Mac was asleep for long enough that the iPhone has given up on every connection there
+  /// was: they are all closed, so that nothing waits on one of them, and whoever was waiting
+  /// for a connection is told there is none. The next `open` makes a new one.
+  func dropAll() {
+    let held = links
+    links = []
+    for link in held {
+      link.idle?.cancel()
+      link.connection.close()
+    }
+    for connection in attempts.values {
+      connection.stateUpdateHandler = nil
+      connection.cancel()
+    }
+    attempts = [:]
+    cable = nil
+    let requests = waiting
+    waiting = []
+    for request in requests {
+      request.answer(nil)
+    }
+  }
+
   // MARK: Streams
 
   private func leastLoaded() -> Link? {
