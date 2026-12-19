@@ -56,7 +56,7 @@ to USB and hotspot.
 - `PhoneWatch.swift`: the proxy's event stream (`0x84`), kept open while the link is in use, so
   the Mac knows at once when the proxy is stopped on the iPhone. It is a session like any other.
 
-The state file says, about once a second, whether an iPhone of this Mac's is in sight, what
+The state file (written within a second of a change, and every 10 seconds regardless) says whether an iPhone of this Mac's is in sight, what
 carries the link, when the iPhone was last heard from (`answered`), how many sessions are open
 (`active`) and how many of those it hasn't answered yet (`pending`), whether the link is
 multiplexed, how many connections to the iPhone are shared (`links`) and how many streams they
@@ -93,7 +93,8 @@ curl --socks5-hostname 127.0.0.1:11081 https://ipinfo.io/org
 
 `--wireless-only` keeps the link off the cable's own network interface, to test the radio while
 the iPhone is plugged in. `--no-multiplexing` goes back to a connection for every session; for an
-installed link, the file `/Users/Shared/nothering-link.no-mux` does the same (`touch` it, and the
+installed link, the file `nothering-link.no-mux` in the settings folder (`/Library/Application
+Support/Nothering Link`) does the same (`touch` it, and the
 link restarts without multiplexing; remove it, and it is back).
 
 ## Pairing
@@ -364,6 +365,19 @@ Tested on an iPhone 17 Pro and macOS 27.2.1.
   traffic still goes into the TUN. Leave Tailscale's exit node off over the link: Tailscale finds
   no default gateway here to bind its traffic to, so with an exit node its own packets would be
   routed into its own tunnel.
+- 2.0.3, from a look through the logs (Dec 18): the link's state file is written only when it
+  changes, plus every 10 seconds (rewriting it every second came to about 2 GB of disk writes a
+  day); "iPhone in sight" and "out of sight" are said only once they have held for 30 seconds
+  (Bonjour flapped every few seconds at times); sing-box keeps its made-up addresses across
+  restarts (`experimental.cache_file`, `/var/db/nothering-tun.cache.db`), so apps holding one
+  from before no longer fail with "missing fakeip record"; reverse lookups of private addresses
+  and Bonjour's `_dns-sd` lookups are answered "no such name" on the Mac instead of going to
+  1.1.1.1 over cellular; sing-box's lines that only say a connection ended are left out of the
+  log, and every line there is stamped in ISO 8601 UTC; the log is readable by root and
+  administrators only; the settings moved from `/Users/Shared`, where any account could change
+  them, to `/Library/Application Support/Nothering Link`, which only the user who ran Set Up
+  can write to (Update Helper… moves them); and the menu bar app looks every 4 seconds unless
+  the iPhone carries the Mac, redrawing only what changed.
 - Finding the iPhone from cold took up to about 40 seconds. Browsing all the time avoids that;
   with a Wi-Fi network joined it cost about 7 ms of average ping to the router.
 - While the iPhone is plugged in, Bonjour reaches it over the cable's network interface, not

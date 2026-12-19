@@ -2,6 +2,11 @@
 # Installs (or updates) the helper from the copy inside Nothering Link.app. The app runs this as
 # root after asking for an administrator password; everything it needs sits beside it.
 #
+#   install.sh [user]
+#
+# <user> (the app passes the one running it; otherwise whoever is at the screen) is the one
+# account that may change the settings, which live in a folder only it and root can write to.
+#
 # Root-owned copies go to /usr/local/libexec/nothering-tun, so nothing a normal user can edit ever
 # runs as root, and a LaunchDaemon keeps helper.sh running.
 #
@@ -16,6 +21,11 @@ PLIST="/Library/LaunchDaemons/$LABEL.plist"
 PIDF="/var/run/nothering-tun.pid"
 LOG="/var/log/nothering-tun.log"
 KEYS="$DEST/p2p-secret"
+CONF="/Library/Application Support/Nothering Link"
+OLDCONF="/Users/Shared"
+FLAGS="nothering-tun.auto-off nothering-link.standby-off nothering-tun.prefer-phone nothering-tun.no-quic nothering-link.no-mux"
+OWNER="${1:-$(stat -f %Su /dev/console)}"
+id -u "$OWNER" >/dev/null 2>&1 || OWNER=root
 FILES="tun helper.sh config.json no-quic.json sing-box nothering-p2p-link VERSION"
 
 [ "$(id -u)" -eq 0 ] || { echo "install.sh has to run as root: use Set Up in Nothering Link."; exit 1; }
@@ -47,6 +57,26 @@ chown -R root:wheel "$DEST"
 chmod 755 "$DEST" "$DEST/tun" "$DEST/helper.sh" "$DEST/sing-box" "$DEST/nothering-p2p-link"
 chmod 644 "$DEST/config.json" "$DEST/no-quic.json" "$DEST/VERSION"
 [ -f "$KEYS" ] && chmod 600 "$KEYS"
+
+# The settings: once in /Users/Shared, where any account could switch the Mac to the iPhone or
+# turn the link off. What was there is carried over (only plain files, and the one word the
+# connect-via setting may hold), then removed.
+if [ ! -d "$CONF" ] || [ -L "$CONF" ]; then rm -f "$CONF"; mkdir -p "$CONF"; fi
+chown "$OWNER:admin" "$CONF" && chmod 755 "$CONF"
+for f in $FLAGS; do
+  if [ -f "$OLDCONF/$f" ] && [ ! -L "$OLDCONF/$f" ]; then touch "$CONF/$f"; chown "$OWNER" "$CONF/$f"; fi
+  rm -f "$OLDCONF/$f"
+done
+if [ -f "$OLDCONF/nothering-link.via" ] && [ ! -L "$OLDCONF/nothering-link.via" ]; then
+  case "$(head -c 16 "$OLDCONF/nothering-link.via" | tr -d '[:space:]')" in
+    cable) echo cable > "$CONF/nothering-link.via" ;;
+    wireless) echo wireless > "$CONF/nothering-link.via" ;;
+  esac
+  [ -f "$CONF/nothering-link.via" ] && chown "$OWNER" "$CONF/nothering-link.via"
+fi
+rm -f "$OLDCONF/nothering-link.via"
+# The log names every site visited: root and administrators may read it, nobody else.
+touch "$LOG" && chgrp admin "$LOG" "$LOG.old" 2>/dev/null; chmod 640 "$LOG" "$LOG.old" 2>/dev/null
 # An app that arrived by AirDrop or a download is quarantined, and so are copies made from it.
 xattr -dr com.apple.quarantine "$DEST" 2>/dev/null
 
@@ -68,7 +98,7 @@ EOF
 chown root:wheel "$PLIST"; chmod 644 "$PLIST"
 
 launchctl bootstrap system "$PLIST" || { echo "the helper didn't load"; exit 1; }
-echo "[$(date '+%F %T')] installed helper $(cat "$DEST/VERSION")" >> "$LOG"
+echo "[$(date -u +%FT%TZ)] install: installed helper $(cat "$DEST/VERSION")" >> "$LOG"
 if [ -f "$KEYS" ]; then echo "helper installed"; else echo "helper installed: not paired yet"; fi
 
 if [ "$was_on" -eq 1 ]; then

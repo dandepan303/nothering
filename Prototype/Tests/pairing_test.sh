@@ -90,8 +90,15 @@ echo "abc123" > "$T/app/VERSION"
   echo '#!/bin/bash'
   echo 'launchctl() { :; }; chown() { :; }; pkill() { :; }; xattr() { :; }'
   sed -e "s#^DEST=.*#DEST=\"$DEST\"#" -e "s#^PLIST=.*#PLIST=\"$T/helper.plist\"#" -e "s#^PIDF=.*#PIDF=\"$T/pid\"#" \
-      -e "s#^LOG=.*#LOG=\"$T/log\"#" -e '/id -u/d' "$HELPER/install.sh" | tail -n +2
+      -e "s#^LOG=.*#LOG=\"$T/log\"#" -e "s#^CONF=.*#CONF=\"$T/conf\"#" -e "s#^OLDCONF=.*#OLDCONF=\"$T/shared\"#" \
+      -e '/id -u/d' "$HELPER/install.sh" | tail -n +2
 } > "$T/app/install.sh"
+# Settings from before they moved out of /Users/Shared: a switch, the connect-via setting, a link
+# planted where a setting would be, and a word the setting doesn't take.
+mkdir -p "$T/shared"
+touch "$T/shared/nothering-tun.prefer-phone"
+printf 'wireless\n' > "$T/shared/nothering-link.via"
+ln -s "$T/elsewhere" "$T/shared/nothering-tun.auto-off"
 echo "from the last version" > "$DEST/stale"
 before="$(cat "$KEYS")"
 out="$(TMPDIR="$T/tmp" bash "$T/app/install.sh")"
@@ -101,6 +108,12 @@ check "readable by its owner only" is "$(mode "$KEYS")" 600
 check "replaces the helper's files" is "$(cat "$DEST/helper.sh")" "new helper.sh"
 check "clears out what the last version left" test ! -e "$DEST/stale"
 check "and leaves no copy of the keys behind" bash -c "[ -z \"\$(ls -A '$T/tmp')\" ]"
+check "moves the settings out of /Users/Shared" bash -c "[ -z \"\$(ls -A '$T/shared')\" ]"
+check "into their own folder, which only its owner can write to" is "$(mode "$T/conf")" 755
+check "a switch that was on stays on" test -e "$T/conf/nothering-tun.prefer-phone"
+check "and the connect-via setting is kept" is "$(cat "$T/conf/nothering-link.via")" wireless
+check "but a link in its place is not followed" test ! -e "$T/conf/nothering-tun.auto-off"
+check "the log is readable by root and administrators only" is "$(mode "$T/log")" 640
 
 # A Mac set up before pairing, updated: the secret from then is still its key.
 printf '%s' "$OLD" > "$KEYS"

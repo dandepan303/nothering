@@ -12,7 +12,7 @@ trap 'kill $(cat "$T/pid" 2>/dev/null) 2>/dev/null || true; rm -rf "$T"' EXIT
 cat > "$T/tun" <<'TUN'
 #!/bin/bash
 case "$1" in
-  on)  sleep 600 & echo $! > "$PIDF"; if [ -e "$QUIC" ]; then echo refused > "$QUICF"; else echo allowed > "$QUICF"; fi ;;
+  on)  sleep 600 >/dev/null 2>&1 & echo $! > "$PIDF"; if [ -e "$QUIC" ]; then echo refused > "$QUICF"; else echo allowed > "$QUICF"; fi ;;
   off) kill "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; rm -f "$PIDF" "$QUICF" ;;
 esac
 TUN
@@ -63,6 +63,7 @@ sed -e "s#^PIDF=.*#PIDF=\"$T/pid\"#" -e "s#^PAUSE=.*#PAUSE=\"$T/off\"#" -e "s#^L
     -e "s#^STATE=.*#STATE=\"$T/state.json\"#" -e "s#^NOSTANDBY=.*#NOSTANDBY=\"$T/nostandby\"#" \
     -e "s#^PREFER=.*#PREFER=\"$T/prefer\"#" -e "s#^QUIC=.*#QUIC=\"$T/quic\"#" -e "s#^QUICF=.*#QUICF=\"$T/quicf\"#" \
     -e "s#^log \"started\"\$#T=\"$T\"; . \"$T/play.sh\"; log \"started\"#" "$HERE/../Helper/helper.sh" > "$T/helper.sh"
+HELPER_SH="$HERE/../Helper/helper.sh"
 bash "$T/helper.sh"
 
 # What it must have decided, in this order.
@@ -101,3 +102,61 @@ if diff <(sed -E 's/(-- [^:,]*).*/\1/' "$T/said") <(sed -E 's/(-- [^:,]*).*/\1/'
 else
   echo "helper: FAILED"; cat "$T/diff"; echo "--- it said:"; cat "$T/said"; exit 1
 fi
+
+# Every line the helper writes is stamped ISO 8601 UTC, as the link and tun stamp theirs.
+grep -Ev '^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\] helper: ' "$T/log" > "$T/unstamped" || true
+[ -s "$T/unstamped" ] && { echo "helper: FAILED  lines without the stamp:"; cat "$T/unstamped"; exit 1; }
+
+# The log is trimmed past 2 MB while sing-box, the link and launchd hold it open appending: what
+# they write next lands at its new start, its last 512 KB are kept in .old, and both stay closed
+# to other accounts.
+L="$T/trim/nothering-tun.log"
+mkdir -p "$T/trim"
+{ sed -n '/^log() /p; /^guard_log() /p; /^trim_log() {/,/^}/p' "$HELPER_SH"; } > "$T/trim/fns.sh"
+(
+  LOG="$L"; . "$T/trim/fns.sh"
+  exec 4>>"$LOG"                       # a writer that keeps it open, as sing-box does
+  head -c 2200000 /dev/zero | tr "\0" x >&4; printf "\nlast line before\n" >&4
+  trim_log
+  echo "first line after" >&4
+  exec 4>&-
+)
+size=$(stat -f %z "$L")
+fail=""
+[ "$size" -lt 4096 ] || fail="the log wasn't emptied ($size bytes)"
+grep -q "log started over" "$L" || fail="it doesn't say it started over"
+grep -q "^first line after$" "$L" || fail="a writer that held it open no longer lands in it"
+[ "$(head -c 1 "$L")" = "[" ] || fail="a writer that held it open left a hole at its start"
+[ "$(stat -f %z "$L.old")" -eq 524288 ] || fail=".old isn't its last 512 KB"
+tail -n 1 "$L.old" | grep -q "^last line before$" || fail=".old doesn't end where the log did"
+[ "$(stat -f %Lp "$L.old")" = 640 ] || fail=".old can be read by any account"
+if [ -z "$fail" ]; then echo "log trim: ok"; else echo "log trim: FAILED  $fail"; exit 1; fi
+
+# sing-box's lines: stamped, without colors, without the connections that merely ended, and
+# started so that whoever ran tun isn't kept waiting by them.
+F="$T/sb"; mkdir -p "$F"
+cat > "$F/sing-box" <<'SB'
+#!/bin/bash
+e=$'\e'
+echo "${e}[31mERROR${e}[0m [${e}[38;5;132m1269394804${e}[0m 397ms] connection: connection download closed: close tcp 172.19.0.1:58565->198.18.0.17:443: endpoint not connected"
+echo "${e}[31mERROR${e}[0m [${e}[38;5;43m2206${e}[0m 3s] connection: open connection to example.com:443 using outbound/socks[phone]: context canceled"
+echo "${e}[31mERROR${e}[0m [${e}[38;5;43m2207${e}[0m 1s] connection: open connection to example.com:443 using outbound/socks[phone]: EOF"
+echo "${e}[31mERROR${e}[0m router: missing fakeip record, try enable \`experimental.cache_file\`" >&2
+echo "${e}[31mERROR${e}[0m network: missing default interface"
+exec sleep 30
+SB
+chmod +x "$F/sing-box"
+{ echo 'shopt -s extglob'; sed -n '/^note() /p; /^sb_log() {/,/^}/p; /^start_sb() {/,/^}/p' "$HERE/../Helper/tun"; } > "$F/fns.sh"
+started=$SECONDS
+out=$(SB="$F/sing-box" LOG="$F/log" PIDF="$F/pid" bash -c ". '$F/fns.sh'; start_sb -c x.json; note 'on: ok'; echo done")
+waited=$((SECONDS - started))
+sleep 1
+fail=""
+[ "$out" = done ] && [ "$waited" -le 2 ] || fail="tun was kept waiting ${waited}s"
+ps -o command= -p "$(cat "$F/pid")" | grep -q "^sleep 30" || fail="the pid file doesn't name sing-box"
+kill "$(cat "$F/pid")" 2>/dev/null
+grep -q $'\e' "$F/log" && fail="colors are left in"
+grep -Eq "endpoint not connected|context canceled|: EOF" "$F/log" && fail="connections that merely ended are logged"
+[ "$(grep -c 'sing-box: ERROR' "$F/log")" -eq 2 ] || fail="the real errors aren't both there"
+grep -Ev '^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\] (sing-box|tun): ' "$F/log" | grep -q . && fail="a line isn't stamped"
+if [ -z "$fail" ]; then echo "sing-box log: ok"; else echo "sing-box log: FAILED  $fail"; cat "$F/log"; exit 1; fi

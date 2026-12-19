@@ -11,7 +11,8 @@ import SwiftUI
 // Pair iPhone… makes the key the Mac and the iPhone share, hands it to the helper, and shows it
 // as a code for the iPhone to scan. Those two steps need a password; the app carries no key.
 // After that the app only reads what the helper and the link write (their state and pid files),
-// and its settings are small files in /Users/Shared that the helper and the link follow.
+// and its settings are small files that the helper and the link follow, in a folder Set Up makes
+// that only this user (and root) can write to.
 
 // MARK: - Settings
 
@@ -28,11 +29,17 @@ enum Via: String, CaseIterable {
 }
 
 enum Settings {
-  static let offFile = "/Users/Shared/nothering-tun.auto-off"
-  static let viaFile = "/Users/Shared/nothering-link.via"
-  static let noStandbyFile = "/Users/Shared/nothering-link.standby-off"
-  static let preferFile = "/Users/Shared/nothering-tun.prefer-phone"
-  static let quicFile = "/Users/Shared/nothering-tun.no-quic"
+  /// Where the settings live, as the installed helper reads them: the folder install.sh makes
+  /// (from 2.0.3), or /Users/Shared for a helper from before it, until Update Helper….
+  static var folder: String {
+    let own = "/Library/Application Support/Nothering Link"
+    return exists(own) ? own : "/Users/Shared"
+  }
+  static var offFile: String { folder + "/nothering-tun.auto-off" }
+  static var viaFile: String { folder + "/nothering-link.via" }
+  static var noStandbyFile: String { folder + "/nothering-link.standby-off" }
+  static var preferFile: String { folder + "/nothering-tun.prefer-phone" }
+  static var quicFile: String { folder + "/nothering-tun.no-quic" }
   static let agentLabel = "local.nothering-link.monitor"
   static var agentFile: String { NSHomeDirectory() + "/Library/LaunchAgents/\(agentLabel).plist" }
 
@@ -170,7 +177,8 @@ enum Helper {
   }
 
   static func install() -> String? {
-    runAsRoot("install.sh", prompt: "Nothering Link wants to set up its helper, which switches the Mac to the iPhone when there's no network.")
+    // This user is the one whose settings the helper follows.
+    runAsRoot("install.sh", argument: NSUserName(), prompt: "Nothering Link wants to set up its helper, which switches the Mac to the iPhone when there's no network.")
   }
 
   static func uninstall() -> String? {
@@ -290,7 +298,7 @@ final class PairingWindow: NSObject, NSWindowDelegate {
 
 // MARK: - State
 
-struct LinkState {
+struct LinkState: Equatable {
   var fresh = false
   var inSight = false
   var carrier = ""
@@ -370,9 +378,18 @@ final class Monitor: ObservableObject {
 
   init() {
     refresh()
-    let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+  }
+
+  /// Looks again every second while the iPhone carries the Mac (the speed is shown), and every
+  /// 4 seconds otherwise, when nothing shown changes often: a settings change refreshes at once.
+  private func schedule() {
+    let interval: TimeInterval = status.isUsingPhone ? 1 : 4
+    guard timer?.timeInterval != interval else { return }
+    timer?.invalidate()
+    let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated { self?.refresh() }
     }
+    timer.tolerance = interval / 4
     RunLoop.main.add(timer, forMode: .common)
     self.timer = timer
   }
@@ -418,8 +435,9 @@ final class Monitor: ObservableObject {
 
     let link = Self.readLink()
     let tunnelOn = Self.tunnelRunning()
-    let network = Self.realNetwork()
-    let wifiIsOn = CWWiFiClient.shared().interface()?.powerOn() ?? false
+    let wifi = CWWiFiClient.shared().interface()
+    let network = Self.realNetwork(wifi: wifi?.interfaceName)
+    let wifiIsOn = wifi?.powerOn() ?? false
 
     var status: Status
     if setup == .missing {
@@ -471,13 +489,14 @@ final class Monitor: ObservableObject {
     }
     previous = link.fresh ? (link.up, link.down, now) : nil
 
-    // Published only when changed, so the menu bar icon isn't redrawn every second.
+    // Published only when changed: every change redraws the menu bar icon and the panel.
     if self.status != status { self.status = status }
     if self.network != network { self.network = network }
     if self.wifiIsOn != wifiIsOn { self.wifiIsOn = wifiIsOn }
-    self.link = link
-    self.rateUp = rateUp
-    self.rateDown = rateDown
+    if self.link != link { self.link = link }
+    if self.rateUp != rateUp { self.rateUp = rateUp }
+    if self.rateDown != rateDown { self.rateDown = rateDown }
+    schedule()
   }
 
   // MARK: Words
@@ -551,8 +570,9 @@ final class Monitor: ObservableObject {
           let updated = json["updated"] as? Double
     else { return LinkState() }
     var state = LinkState()
-    // The link rewrites its state every second; it also restarts when a setting changes.
-    state.fresh = Date().timeIntervalSince1970 - updated < 8
+    // The link writes its state when it changes and every 10 seconds regardless; it also
+    // restarts when a setting changes.
+    state.fresh = Date().timeIntervalSince1970 - updated < 30
     state.inSight = state.fresh && (json["inSight"] as? Bool ?? false)
     state.carrier = json["carrier"] as? String ?? ""
     state.up = (json["up"] as? NSNumber)?.uint64Value ?? 0
@@ -573,8 +593,7 @@ final class Monitor: ObservableObject {
   }
 
   /// The Wi-Fi or Ethernet interface with a real address, by the helper's own test.
-  private static func realNetwork() -> String? {
-    let wifi = CWWiFiClient.shared().interface()?.interfaceName
+  private static func realNetwork(wifi: String?) -> String? {
     var interfaces: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&interfaces) == 0, let first = interfaces else { return nil }
     defer { freeifaddrs(interfaces) }

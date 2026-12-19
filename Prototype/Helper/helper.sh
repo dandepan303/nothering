@@ -12,17 +12,24 @@ LINK="$DIR/nothering-p2p-link"
 SECRET="$DIR/p2p-secret"
 PORT=11081
 PIDF="/var/run/nothering-tun.pid"
-PAUSE="/Users/Shared/nothering-tun.auto-off"
+# The settings Nothering Link writes, in a folder only the person who set the helper up (and
+# root) can write to: install.sh makes it, and moves there what was in /Users/Shared before.
+CONF="/Library/Application Support/Nothering Link"
+PAUSE="$CONF/nothering-tun.auto-off"
 LOG="/var/log/nothering-tun.log"
 STATE="/var/run/nothering-link.json"
-NOSTANDBY="/Users/Shared/nothering-link.standby-off"
-PREFER="/Users/Shared/nothering-tun.prefer-phone"
-QUIC="/Users/Shared/nothering-tun.no-quic"
+NOSTANDBY="$CONF/nothering-link.standby-off"
+PREFER="$CONF/nothering-tun.prefer-phone"
+QUIC="$CONF/nothering-tun.no-quic"
 QUICF="/var/run/nothering-tun.quic"
 # How long the link gets to reach the iPhone again after the Mac wakes, in seconds.
 WAKING=15
 
-log() { echo "[$(date '+%F %T')] helper: $*" >> "$LOG"; }
+# Stamped as the link and tun stamp theirs: ISO 8601, UTC.
+log() { echo "[$(date -u +%FT%TZ)] helper: $*" >> "$LOG"; }
+
+# The log names every site visited: root and administrators may read it, nobody else.
+guard_log() { chgrp admin "$@" 2>/dev/null; chmod 640 "$@" 2>/dev/null; }
 
 tun_running() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
 
@@ -69,13 +76,15 @@ woke_at() {
   echo "${at:-0}"
 }
 
-# Past 2 MB the log's last part moves to .old and it starts over. Emptied in place, not replaced:
-# sing-box and the link keep it open, appending.
+# Past 2 MB the log's last 512 KB move to .old and it starts over. Emptied in place, not
+# replaced: sing-box, the link and launchd keep it open, appending (O_APPEND, so their next line
+# lands at the new start rather than past a hole). Prototype/Tests/helper_test.sh checks this.
 trim_log() {
   local size
   size=$(stat -f %z "$LOG" 2>/dev/null || echo 0)
   [ "$size" -gt 2097152 ] || return 0
   tail -c 524288 "$LOG" > "$LOG.old" 2>/dev/null
+  guard_log "$LOG.old"
   : > "$LOG"
   log "log started over (its last part is in $LOG.old)"
 }
@@ -117,7 +126,9 @@ forget_old_secret() {
   ) && log "the iPhone answers to the pairing: the secret from before pairing is no longer kept"
 }
 
+touch "$LOG"; guard_log "$LOG" "$LOG.old"
 log "started"
+trim_log
 link_stop
 ready=0     # polls in a row that the iPhone answered while the interface is off
 missed=0    # times in a row that it didn't while the interface is on
@@ -205,7 +216,10 @@ while :; do
       else
         log "no network and the iPhone answers: turning on"
       fi
-      "$TUN" on "$(stat -f %Su /dev/console)" >> "$LOG" 2>&1 || sleep 10
+      # What tun says goes in the log stamped, as one line.
+      out=$("$TUN" on "$(stat -f %Su /dev/console)" 2>&1); rc=$?
+      [ -n "$out" ] && log "tun: ${out//$'\n'/; }"
+      [ "$rc" -eq 0 ] || sleep 10
       ready=0
     fi
   fi

@@ -17,21 +17,23 @@ import Network
 //                      own (what Pair iPhone… in Nothering Link shows as a QR code), and below
 //                      it, on a Mac set up before pairing, the secret from then, which is used
 //                      for as long as the iPhone doesn't take the pairing
-//   --state-file       write what the link is doing, as JSON, about once a second (for the menu
-//                      bar monitor, and for the helper, which goes by when the iPhone was last
-//                      heard from)
+//   --state-file       write what the link is doing, as JSON, within a second of a change and
+//                      every 10 seconds regardless (for the menu bar monitor, and for the
+//                      helper, which goes by when the iPhone was last heard from)
 //   --wireless-only    keep off the cable's interface, to test the radio while plugged in
 //   --no-multiplexing  a connection for every session, as before multiplexing. The file
-//                      /Users/Shared/nothering-link.no-mux does the same for an installed link.
+//                      nothering-link.no-mux in the settings folder (/Library/Application
+//                      Support/Nothering Link) does the same for an installed link.
 
 func fail(_ message: String) -> Never {
-  FileHandle.standardError.write(Data((message + "\n").utf8))
+  log(message)
   exit(64)
 }
 
+/// A line for the helper's log, stamped as the helper and tun stamp theirs: ISO 8601, UTC.
 func log(_ message: String) {
   let stamp = ISO8601DateFormatter().string(from: Date())
-  FileHandle.standardError.write(Data("[\(stamp)] \(message)\n".utf8))
+  FileHandle.standardError.write(Data("[\(stamp)] link: \(message)\n".utf8))
 }
 
 var port: UInt16 = 11081
@@ -76,8 +78,11 @@ PeerTransport.raiseFileLimit()
 // The tests look for a service of their own, so they never meet a real iPhone (nor the real link them).
 let serviceType = ProcessInfo.processInfo.environment["NOTHERING_P2P_SERVICE"] ?? PeerTransport.serviceType
 
+// The menu bar app's settings, in a folder only the person who set the helper up (and root) can
+// write to.
+let settingsFolder = "/Library/Application Support/Nothering Link"
 // Which way to reach the iPhone, as the menu bar app's setting says: a one-word file, absent for auto.
-let viaFile = "/Users/Shared/nothering-link.via"
+let viaFile = settingsFolder + "/nothering-link.via"
 func readVia() -> String {
   let word = (try? String(contentsOfFile: viaFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   return ["cable", "wireless"].contains(word) ? word : "auto"
@@ -89,7 +94,7 @@ log("keys: \(keys.map(\.label).joined(separator: ", then "))")
 
 // A way back to a connection for every session, should sharing them ever be what is wrong: the
 // file is there or it isn't.
-let noMuxFile = "/Users/Shared/nothering-link.no-mux"
+let noMuxFile = settingsFolder + "/nothering-link.no-mux"
 func readMultiplexes() -> Bool {
   !noMultiplexing && !FileManager.default.fileExists(atPath: noMuxFile)
 }
@@ -116,6 +121,22 @@ var strangers = 0
 var lastPhone: Phone?
 var lastSeen = Date.distantPast
 let grace: TimeInterval = 20
+/// Whether the iPhone is in sight, as the log and the state file say it. Bonjour drops it and
+/// finds it again every few seconds at times (with the Mac waking briefly in the background), so
+/// a change is only said once it has held for half a minute; the link itself goes by what is in
+/// sight right now. The first sighting is said at once.
+var saysInSight = false
+var everInSight = false
+var sightChanged = Date.distantPast
+let sightHold = ProcessInfo.processInfo.environment["NOTHERING_P2P_SIGHT_HOLD"].flatMap { TimeInterval($0) } ?? 30
+func settleSight() {
+  let inSight = !phones.isEmpty
+  guard inSight != saysInSight else { return }
+  guard !everInSight || Date().timeIntervalSince(sightChanged) >= sightHold else { return }
+  saysInSight = inSight
+  everInSight = everInSight || inSight
+  log(inSight ? "iPhone in sight (key \(keys[phones[0].keys[0]].label))" : "iPhone out of sight")
+}
 
 var pipes: [ObjectIdentifier: ClientSession] = [:]
 /// What carried the most recent session, and when: the link has no carrier until it's used.
@@ -142,9 +163,7 @@ func sight(_ results: Set<NWBrowser.Result>) {
     let candidates = PeerTransport.candidates(among: keys, for: PeerTransport.advertisedIDs(in: result.metadata))
     if candidates.isEmpty { unpaired += 1 } else { found.append(Phone(endpoint: result.endpoint, keys: candidates)) }
   }
-  if found.isEmpty != phones.isEmpty {
-    log(found.isEmpty ? "iPhone out of sight" : "iPhone in sight (key \(keys[found[0].keys[0]].label))")
-  }
+  if found.isEmpty != phones.isEmpty { sightChanged = Date() }
   if unpaired != strangers, unpaired > 0 {
     log("an iPhone in sight isn't paired with this Mac: pair it from Nothering Link, or it is someone else's")
   }
@@ -345,21 +364,26 @@ let watchTimer = DispatchSource.makeTimerSource(queue: queue)
 watchTimer.schedule(deadline: .now() + 1, repeating: 1)
 watchTimer.setEventHandler {
   watch.want(Date().timeIntervalSince(lastClient) < watchLinger)
+  settleSight()
 }
 watchTimer.resume()
 
-// Say what the link is doing, for the menu bar monitor, the helper and `tun status`.
+// Say what the link is doing, for the menu bar monitor, the helper and `tun status`. Looked at
+// every second, written only when something in it changed, and every 10 seconds regardless, so
+// readers can tell the link is alive: rewritten every second it came to about 2 GB of disk
+// writes a day.
 var stateTimer: DispatchSourceTimer? // kept here: a timer nothing holds on to stops
+var stateWritten: (body: Data, at: Date)?
+let stateHeartbeat: TimeInterval = 10
 if let stateFile {
   let timer = DispatchSource.makeTimerSource(queue: queue)
   stateTimer = timer
   timer.schedule(deadline: .now(), repeating: 1)
   timer.setEventHandler {
-    let inSight = !phones.isEmpty
+    let inSight = saysInSight
     // A carrier is only as fresh as the last connection it carried.
     let current = Date().timeIntervalSince(carrierSeen) < 30 ? carrier?.rawValue ?? "" : ""
-    let state: [String: Any] = [
-      "updated": Date().timeIntervalSince1970,
+    var state: [String: Any] = [
       "inSight": inSight,
       "carrier": current,
       // When the iPhone was last heard from (0: not yet, or it said it stopped). The helper goes
@@ -382,6 +406,10 @@ if let stateFile {
       "up": bytesUp,
       "down": bytesDown,
     ]
+    guard let body = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]) else { return }
+    if let written = stateWritten, written.body == body, Date().timeIntervalSince(written.at) < stateHeartbeat { return }
+    stateWritten = (body, Date())
+    state["updated"] = Date().timeIntervalSince1970
     guard let data = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]) else { return }
     let url = URL(fileURLWithPath: stateFile)
     try? data.write(to: url, options: .atomic)

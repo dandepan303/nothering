@@ -44,5 +44,5 @@ mv -f "$KEYS.new" "$KEYS" || { rm -f "$KEYS.new"; echo "can't put the key in pla
 # The link reads its keys again when told to, and goes on with what it is doing.
 pkill -HUP -f "^$DEST/nothering-p2p-link --secret-file" 2>/dev/null
 # The ID names the key in the clear on the air; it is no secret.
-echo "[$(date '+%F %T')] paired: key $id" >> "$LOG"
+echo "[$(date -u +%FT%TZ)] pair: paired: key $id" >> "$LOG"
 echo "paired"

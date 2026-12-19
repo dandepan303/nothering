@@ -20,7 +20,7 @@ if [ $# -gt 1 ] || [ -f "${1:-}" ]; then
 fi
 OUT="${1:-$HERE/build}"
 SING_BOX_VERSION="1.14.9"
-VERSION_NAME="2.0.2"
+VERSION_NAME="2.0.3"
 
 [ "$(uname -m)" = "arm64" ] || { echo "this builds for Apple silicon only"; exit 1; }
 

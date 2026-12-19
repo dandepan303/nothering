@@ -12,7 +12,7 @@ PLIST="/Library/LaunchDaemons/$LABEL.plist"
 launchctl bootout "system/$LABEL" 2>/dev/null
 pkill -f "^$DEST/nothering-p2p-link --secret-file" 2>/dev/null
 [ -x "$DEST/tun" ] && "$DEST/tun" off >/dev/null 2>&1
-rm -f "$PLIST" /var/run/nothering-link.json /var/run/nothering-tun.pid /var/run/nothering-tun-watchdog.pid /var/run/nothering-tun.quic
+rm -f "$PLIST" /var/run/nothering-link.json /var/run/nothering-tun.pid /var/run/nothering-tun-watchdog.pid /var/run/nothering-tun.quic /var/db/nothering-tun.cache.db
 rm -rf "$DEST"
-echo "[$(date '+%F %T')] removed helper" >> /var/log/nothering-tun.log
+echo "[$(date -u +%FT%TZ)] uninstall: removed helper" >> /var/log/nothering-tun.log
 echo "helper removed"

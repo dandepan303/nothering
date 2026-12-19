@@ -31,14 +31,20 @@ WPIDF="/var/run/nothering-tun-watchdog.pid"
 LOG="/var/log/nothering-tun.log"
 STATE="/var/run/nothering-link.json"
 SVC="State:/Network/Service/nothering-tun"
-PAUSE="/Users/Shared/nothering-tun.auto-off"
+# The settings Nothering Link writes: a folder only the person who set the helper up (and root)
+# can write to, made by install.sh.
+CONF="/Library/Application Support/Nothering Link"
+PAUSE="$CONF/nothering-tun.auto-off"
 # With this file, web traffic over QUIC (HTTP/3) is refused, so browsers fall back to TCP: UDP
 # reaches the iPhone inside a TCP stream, where QUIC's own recovery works against TCP's, while a
 # TCP connection is opened afresh by the iPhone itself. Off unless chosen in Nothering Link: it
 # isn't measured to be faster, and a browser that remembers a site as HTTP/3 was seen to wait 9
 # seconds on its first visit before falling back.
-QUIC="/Users/Shared/nothering-tun.no-quic"
+QUIC="$CONF/nothering-tun.no-quic"
 QUICF="/var/run/nothering-tun.quic"
+# sing-box keeps the made-up addresses it handed out here (experimental.cache_file in config.json),
+# so an app still holding one from before the interface was last restarted reaches its site.
+CACHEF="/var/db/nothering-tun.cache.db"
 # Tailscale on macOS ignores every utun interface when it decides whether the Mac has a network
 # (net/netmon isInterestingInterface), so with only this TUN it sat at "Starting" for good. A fake
 # Ethernet interface holding a documentation address (192.0.2.1, never routed) is enough for it:
@@ -48,6 +54,32 @@ FETHIP="192.0.2.1"
 SBPAT="^[^ ]*/sing-box run -c [^ ]*nothering-tun/config[^ ]*[.]json"
 
 LINKPAT="^$DIR/nothering-p2p-link --secret-file"
+
+# The same stamp as the helper's and the link's lines: ISO 8601, UTC.
+note() { echo "[$(date -u +%FT%TZ)] tun: $*" >> "$LOG"; }
+
+# sing-box's lines go to the log stamped like the rest, without its colors, and without the
+# connections that merely ended or were given up on (most of what it says, all of it as ERROR).
+shopt -s extglob
+sb_log() {
+  local line e=$'\e'
+  while IFS= read -r line; do
+    line="${line//$e\[*([0-9;])m/}"
+    case "$line" in
+      *"context canceled"* | *"endpoint not connected"* | *"connection reset"* | *": EOF" | *"unexpected EOF" | \
+        *"use of closed network connection"* | *"operation was canceled"* | *"force closed via ClientConn.Close"*) ;;
+      *) echo "[$(date -u +%FT%TZ)] sing-box: $line" ;;
+    esac
+  done
+}
+
+# Starts sing-box with these arguments, its pid in $PIDF (the filter's own output is set with
+# exec, so it holds open nothing that whoever ran tun waits on). helper_test.sh checks both.
+start_sb() {
+  "$SB" run "$@" > >(exec >>"$LOG" 2>&1; sb_log) 2>&1 </dev/null &
+  echo $! > "$PIDF"
+  disown 2>/dev/null
+}
 
 # Whether the link is running. Asked of the process list, not of its port: every connection to
 # the port, even one that says nothing, makes the link open one to the iPhone.
@@ -128,7 +160,7 @@ up() {
 
   [ -x "$SB" ] || { echo "sing-box is missing from $DIR: set the helper up again from Nothering Link."; exit 1; }
   [ -f "$conf" ] || { echo "missing $conf"; exit 1; }
-  echo "[$(date '+%F %T')] on (user $user)" >> "$LOG"
+  note "on (user $user)"
   link_up || { echo "The link isn't running on the Mac (the helper starts it)."; exit 2; }
 
   # The phone has to answer before the Mac's traffic is pointed at it.
@@ -142,16 +174,16 @@ up() {
     exit 3
   fi
 
+  # Made beforehand, readable by root only: it holds the names of the sites visited.
+  touch "$CACHEF" && chmod 600 "$CACHEF"
   # What the helper compares the setting with, to start over when it changes.
   if [ -e "$QUIC" ]; then
     echo refused > "$QUICF"
-    "$SB" run -c "$conf" -c "$DIR/no-quic.json" >>"$LOG" 2>&1 </dev/null &
+    start_sb -c "$conf" -c "$DIR/no-quic.json"
   else
     echo allowed > "$QUICF"
-    "$SB" run -c "$conf" >>"$LOG" 2>&1 </dev/null &
+    start_sb -c "$conf"
   fi
-  echo $! > "$PIDF"
-  disown 2>/dev/null
 
   local utun=""
   for _ in 1 2 3 4 5 6; do
@@ -186,7 +218,7 @@ SC
   # For Tailscale (see FETH above). Not having it only costs Tailscale, so a failure is just logged.
   ifconfig "$FETH" destroy 2>/dev/null
   ifconfig "$FETH" create 2>>"$LOG" && ifconfig "$FETH" inet "$FETHIP/32" up 2>>"$LOG" \
-    || echo "[$(date '+%T')] couldn't add $FETH: Tailscale will wait for a network" >> "$LOG"
+    || note "couldn't add $FETH: Tailscale will wait for a network"
 
   # Stop by itself if sing-box dies or the link goes away, so the Mac never points at nothing.
   bash -c '
@@ -198,7 +230,7 @@ SC
   echo $! > "$WPIDF"
   disown 2>/dev/null
 
-  echo "[$(date '+%T')] on: ok ($utun, $(link_name))" >> "$LOG"
+  note "on: ok ($utun, $(link_name))"
   echo "on ($utun, $(link_name))"
 }
 
@@ -216,7 +248,7 @@ case "$CMD" in
     if [ "$(id -u)" -ne 0 ]; then elevate; else up "${2:-${SUDO_USER:-$(stat -f %Su /dev/console)}}"; fi
     ;;
   off)
-    if [ "$(id -u)" -ne 0 ]; then elevate; else down; echo "[$(date '+%F %T')] off" >> "$LOG"; echo "off"; fi
+    if [ "$(id -u)" -ne 0 ]; then elevate; else down; note "off"; echo "off"; fi
     ;;
   auto)
     case "${2:-}" in
