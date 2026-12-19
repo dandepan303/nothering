@@ -51,17 +51,29 @@ to USB and hotspot.
   with a limit on how much may wait to be sent. It also decides what the end of a stream means
   (below).
 - `LocalListener.swift`: the local SOCKS5 port, as a plain socket that accepts every waiting
-  client at once. Each client is the proxy's own `SocketStream`, compiled into the tool.
+  client at once. Each client is the proxy's own `SocketStream`, compiled into the tool. A
+  client that can't be taken (no file descriptor left for it) is dropped by the system, which
+  the link now says in the log.
+- `Sight.swift`: whether the iPhone counts as in sight, which takes more than its being listed
+  (see "In sight" below).
 - `DatagramTranslation.swift`: that translation, on its own so it can be checked.
 - `PhoneWatch.swift`: the proxy's event stream (`0x84`), kept open while the link is in use, so
   the Mac knows at once when the proxy is stopped on the iPhone. It is a session like any other.
 
-The state file (written within a second of a change, and every 10 seconds regardless) says whether an iPhone of this Mac's is in sight, what
+The state file (written within a second of a change, and every 10 seconds regardless) says whether an iPhone of this Mac's is in sight
+(`inSight`: listed, and the last word from it was an answer), whether the system lists one at
+all (`listed`) and how many connections to it in a row have come to nothing (`unanswered`), what
 carries the link, when the iPhone was last heard from (`answered`), how many sessions are open
 (`active`) and how many of those it hasn't answered yet (`pending`), whether the link is
 multiplexed, how many connections to the iPhone are shared (`links`) and how many streams they
 carry (`streams`), which key the iPhone answered to (`key`: a pairing's ID, or `old`), and how
-many iPhones are in sight that are paired with some other Mac (`strangers`).
+many iPhones are in sight that are paired with some other Mac (`strangers`). And what tells
+afterwards how a stall went: the most sessions that were open at once and when (`peak`,
+`peakAt`), when a client was last taken off the local port (`accepted`), how many couldn't be
+and why (`acceptFailures`, `acceptError`, an errno), and how many files the link may hold
+open (`fileLimit`). The file is written over every few seconds and removed when the link
+stops, so the helper puts what it said in the log when the iPhone stops answering ("the link
+said: …") and when it stops the link.
 
 ## Trying it
 
@@ -236,6 +248,46 @@ middle of use with nothing else going on).
   went unanswered before the sleep. An iPhone that is really gone turns the interface off
   about 20 to 30 seconds after the wake.
 
+### In sight
+
+What the system lists is not proof that the iPhone is there. On Dec 19 the Mac woke after
+eight minutes of sleep, and the system listed the iPhone's listener as it had been before, on
+a port that was gone (the listener had restarted meanwhile, most likely with the app). The
+link said "iPhone in sight" and dialled it six times in 65 seconds, each ending in "No network
+route" in the system log, until the system let the record go and a new one connected at once.
+Nothing the Mac does reaches a port that is gone; what it can do is not say more than it
+knows, say what would help, and be quick once the iPhone is back.
+
+- **In sight means it answered.** The iPhone counts as in sight once it has answered a
+  connection, and stops counting when the Mac has slept for 20 seconds or more, or when two
+  connections in a row come to nothing while nothing else is heard from it. Until it answers
+  again it is only listed (`listed` in the state file, with `unanswered`).
+- **The link asks.** An iPhone that is listed and in doubt is asked by the link itself: a
+  connection nobody is waiting for, greeted and left to be used or to close. At once after a
+  wake and when a listing turns up afresh, then after 30 seconds, a minute, and every two
+  minutes. In the Mac's short wakes with the screen dark it waits (`kern.useractive_abs_time`
+  against `kern.wake_abs_time`), unless one lasts 20 seconds. So on Wi-Fi, with nothing using
+  the link, "Ready · iPhone in range" is back within a second or so of a wake if the iPhone is
+  there.
+- **Looking afresh.** After two connections in a row that came to nothing the link stops going
+  by what it was told: it drops the browser and the iPhone it remembers, and starts looking
+  from scratch, then again after 6 more, 12 more, and every 24 from there. Rarely on purpose:
+  what the system itself remembers is beyond the link's reach, and whether starting over makes
+  it forget sooner or later isn't known (see "What is not verified"). If it hands the same
+  listing over again, that is tried again, and still isn't in sight until it answers.
+- **The menu bar says what to do.** With no network and an iPhone that is listed and doesn't
+  answer, Nothering Link says "Open Nothering P2P on your iPhone" (after the first connection
+  that came to nothing, about 10 seconds), where it used to say "Connecting to iPhone…" and
+  then "iPhone not found". On Wi-Fi it says "Standing by · iPhone not answering". `tun status`
+  says "listed, and not answering".
+- **Turning on.** Before the interface comes up, `tun` fetches a small page through the link
+  to see that the iPhone reaches the internet. A request the iPhone can't serve yet doesn't
+  come good by being waited on, while a new one goes through at once: on Dec 19 two tries were
+  waited out for 10 seconds each, and turning on took 30 seconds instead of 3. When the link
+  has just heard from the iPhone a try now gets 4 seconds, with the next a second later, five
+  in all (24 seconds at most, where it was 36). The page is Apple's 68-byte test page, not its
+  250 KB front page, so that 4 seconds are enough on a slow connection.
+
 ### Figures
 
 A burst is that many clients at once, each connecting through the link, sending a line and
@@ -294,7 +346,12 @@ since nothing here can put the Mac to sleep), restarts its listener, and switche
 It does that three times: with both ends multiplexing; with the stand-in as an iPhone from before
 multiplexing and pairing, and a link that holds a pairing above the old secret; and with the link
 told not to multiplex. Then the stand-in changes from the old build to the paired one, and back,
-under a link that keeps running.
+under a link that keeps running. Last, a listing with no iPhone behind it (a service registered
+on a port nobody listens on, as the system listed the iPhone's old listener on Dec 19): the
+link must not call it in sight, must ask it by itself, look afresh after two connections that
+came to nothing, and the Mac app must say "Open Nothering P2P on your iPhone" for the state it
+writes; then the stand-in turns up afresh and is in sight within seconds with no client
+asking, and stays out of sight after a played wake until it has answered again.
 
 Before that it runs, without any network: the multiplexer's own checks (`Tests/MuxChecks.swift`);
 the pairing's (`Tests/PairingChecks.swift`: the code made, read back, and refused when damaged or
@@ -303,10 +360,16 @@ the two ends of a pairing, and against the wrong key); the UDP translation's; th
 connections' (`Tests/LinksChecks.swift`: the iPhone's end played on two loopback ports, one
 counted as the radio and one as the cable, to see what the link does when it is told of a
 better path and the cable answers, never answers, answers and goes silent, or is pulled, and
-what it drops after a sleep); `Tests/helper_test.sh`, which plays a script of networks coming
-and going, and of the Mac sleeping and waking, at `helper.sh` and checks what it decides; and
-`Tests/pairing_test.sh`, which runs `pair.sh`, `install.sh` and the
-helper's tidying on key files in a temporary folder. It also has the Mac app draw what Pair
+what it drops after a sleep, what it does when asked with nobody waiting, and what counts as a
+connection that came to nothing); `Tests/SightChecks.swift` (when the iPhone counts as in sight,
+when it is asked and looked for afresh, with the clock played); `Tests/ListenerChecks.swift`
+(the local port with every file descriptor used up: the client is dropped and reported, and
+the next ones are taken); `Tests/helper_test.sh`, which plays a script of networks coming
+and going, and of the Mac sleeping and waking, at `helper.sh` and checks what it decides, and
+what it writes in the log of the link's numbers; `Tests/tun_test.sh`, which plays the tries
+of the check `tun` makes before the interface comes up; and
+`Tests/pairing_test.sh`, which runs `pair.sh`, `install.sh` (the daemon's settings among what
+it writes) and the helper's tidying on key files in a temporary folder. It also has the Mac app draw what Pair
 iPhone… shows, and reads the code back off the picture with the system's barcode reader.
 
 ## The whole Mac side as one app
@@ -365,6 +428,17 @@ Tested on an iPhone 17 Pro and macOS 27.2.1.
   traffic still goes into the TUN. Leave Tailscale's exit node off over the link: Tailscale finds
   no default gateway here to bind its traffic to, so with an exit node its own packets would be
   routed into its own tunnel.
+- 2.0.4, from two drops on Dec 19. The first is "In sight" above. In the second, sing-box
+  couldn't connect to the link's local port for a minute ("dial tcp 127.0.0.1:11081: i/o
+  timeout"), and the lead was the 256 open files a daemon starts out with. What was found:
+  the link has raised its own limit when it starts since 2.0 (started as the helper starts it,
+  it gets 10240, which it now says in the log), and on macOS a client that can't be given a
+  file descriptor is dropped at once, not left to time out. So that drop was more likely the
+  link not getting to run at all for a while (the Mac's swap was full) than its running out
+  of descriptors. What 2.0.4 does about it is make the next one readable: the LaunchDaemon
+  gives the helper, the link and sing-box 10240 files from the start; a client the link
+  can't take is logged with its errno; and the state file and the log keep the numbers (see
+  the state file above).
 - 2.0.3, from a look through the logs (Dec 18): the link's state file is written only when it
   changes, plus every 10 seconds (rewriting it every second came to about 2 GB of disk writes a
   day); "iPhone in sight" and "out of sight" are said only once they have held for 30 seconds
@@ -436,6 +510,20 @@ Tested on an iPhone 17 Pro and macOS 27.2.1.
   a connection with the parameters the link uses for "by the cable only" reached the iPhone's
   listener in 20 ms, as far as plain TCP goes (the key is root's). The move itself has only
   run against the stand-in (`Tests/LinksChecks.swift`), where a port stands for the cable.
+- What 2.0.4 does about a listing from before a sleep, on a real iPhone. The stand-in for it
+  is a service registered on a port nobody listens on, where a connection is refused at once;
+  the real one went nowhere without a word ("No network route"). Not known: whether looking
+  afresh makes the system let go of what it remembers any sooner (it may as well hand the same
+  record over again, which is why it is done rarely), and whether `kern.useractive_abs_time`
+  tells a wake with the screen dark from a real one on every Mac (if it doesn't, the iPhone
+  is asked 20 seconds late, or in dark wakes too). To be seen in the log after such a wake:
+  no "iPhone in sight" until "the iPhone answers to key …", and "… connections to the iPhone
+  in a row came to nothing: looking for it afresh" about 25 seconds in.
+- The new check before the interface comes up, against an iPhone whose cellular isn't ready:
+  the tries were played by a script, not by a phone.
+- The open-file limit in the LaunchDaemon: the file is checked as written, not as launchd
+  applies it. After Update Helper… the link's first line in the log says what it got ("open
+  files allowed: 10240").
 - A real wake. The link's part is played by a signal and the helper's by a script; this Mac
   was not put to sleep, which would have cut the session doing the work. To be seen in
   `/var/log/nothering-tun.log` after the lid has been closed for a minute with the interface

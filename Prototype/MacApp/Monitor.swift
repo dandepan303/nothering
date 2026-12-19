@@ -300,7 +300,12 @@ final class PairingWindow: NSObject, NSWindowDelegate {
 
 struct LinkState: Equatable {
   var fresh = false
+  /// Listed, and the last word from it was an answer.
   var inSight = false
+  /// The system lists an iPhone of this Mac's, which may be what it remembered from before a
+  /// sleep, and how many connections to it in a row have come to nothing.
+  var listed = false
+  var unanswered = 0
   var carrier = ""
   var up: UInt64 = 0
   var down: UInt64 = 0
@@ -312,6 +317,11 @@ struct LinkState: Equatable {
   var key = ""
   /// iPhones in sight that are paired, and not with this Mac.
   var strangers = 0
+
+  /// Listed, and connections to it come to nothing: its app has most likely stopped.
+  var isSilent: Bool { listed && !inSight && unanswered > 0 }
+  /// Listed and not heard from yet: the link is asking it.
+  var isBeingAsked: Bool { listed && !inSight && unanswered == 0 }
 }
 
 enum Status: Equatable {
@@ -330,6 +340,8 @@ enum Status: Equatable {
   case searching
   /// No network, and the iPhone hasn't turned up for a while.
   case notFound
+  /// No network, and the iPhone is listed but doesn't answer: its app has most likely stopped.
+  case notAnswering
 
   /// The dot always means the same thing: how the link to the iPhone is doing.
   /// Green: reachable. Yellow: working on it. Red: needed and not there. None: not needed, or off.
@@ -337,7 +349,7 @@ enum Status: Equatable {
     switch self {
     case .using, .ready: .systemGreen
     case .connecting, .searching: .systemYellow
-    case .notFound, .helperDown, .unpaired: .systemRed
+    case .notFound, .notAnswering, .helperDown, .unpaired: .systemRed
     case .off, .standingBy: nil
     }
   }
@@ -346,6 +358,27 @@ enum Status: Equatable {
   var isUsingPhone: Bool {
     if case .using = self { return true }
     return false
+  }
+
+  /// What the helper and the link report, as a status, once the helper is set up, paired and
+  /// switched on. `onNetwork`: the Mac has Wi-Fi or Ethernet of its own.
+  static func of(link: LinkState, tunnelOn: Bool, onNetwork: Bool, prefersPhone: Bool, staysReady: Bool) -> Status {
+    if tunnelOn { return .using(carrier: link.carrier) }
+    if onNetwork, prefersPhone {
+      // The iPhone is wanted in place of the network: the helper turns it on once it answers.
+      guard link.fresh else { return .helperDown }
+      return link.inSight ? .connecting : .standingBy
+    }
+    if onNetwork {
+      guard staysReady else { return .standingBy }
+      guard link.fresh else { return .helperDown }
+      return link.inSight ? .ready : .standingBy
+    }
+    guard link.fresh else { return .helperDown }
+    if link.inSight || link.isBeingAsked { return .connecting }
+    // Saying "looking" for as long as the system hands out a listing that doesn't answer
+    // would leave the one thing that helps unsaid.
+    return link.isSilent ? .notAnswering : .searching
   }
 }
 
@@ -433,7 +466,7 @@ final class Monitor: ObservableObject {
     if prefersPhone != Settings.prefersPhone { prefersPhone = Settings.prefersPhone }
     if refusesQUIC != Settings.refusesQUIC { refusesQUIC = Settings.refusesQUIC }
 
-    let link = Self.readLink()
+    let link = Self.readLink(at: Self.stateFile)
     let tunnelOn = Self.tunnelRunning()
     let wifi = CWWiFiClient.shared().interface()
     let network = Self.realNetwork(wifi: wifi?.interfaceName)
@@ -446,29 +479,8 @@ final class Monitor: ObservableObject {
       status = .unpaired
     } else if !isOn {
       status = .off
-    } else if tunnelOn {
-      status = .using(carrier: link.carrier)
-    } else if network != nil, prefersPhone {
-      // The iPhone is wanted in place of the network: the helper turns it on once it answers.
-      if !link.fresh {
-        status = .helperDown
-      } else {
-        status = link.inSight ? .connecting : .standingBy
-      }
-    } else if network != nil {
-      if !staysReady {
-        status = .standingBy
-      } else if !link.fresh {
-        status = .helperDown
-      } else {
-        status = link.inSight ? .ready : .standingBy
-      }
-    } else if !link.fresh {
-      status = .helperDown
-    } else if link.inSight {
-      status = .connecting
     } else {
-      status = .searching
+      status = .of(link: link, tunnelOn: tunnelOn, onNetwork: network != nil, prefersPhone: prefersPhone, staysReady: staysReady)
     }
     // Trying turns into "not found" once it has gone on longer than a cold find takes
     // (not while the Mac has a network to fall back on: nothing is missing then).
@@ -502,35 +514,50 @@ final class Monitor: ObservableObject {
   // MARK: Words
 
   var subtitle: String {
-    switch status {
-    case .off: "Off"
-    case .helperDown: setup == .missing ? "Not set up yet" : "The helper isn't running"
-    case .unpaired: "Not paired with an iPhone"
-    case let .using(carrier):
-      "On via \(Self.name(of: carrier)) · ↑ \(bytes(Double(link.up))) ↓ \(bytes(Double(link.down)))"
-    case .ready: "Ready · iPhone in range"
-    case .standingBy: staysReady || prefersPhone ? "Standing by · iPhone not in range" : "Standing by"
-    case .connecting: "Connecting to iPhone…"
-    case .searching: "Looking for iPhone…"
-    case .notFound: "iPhone not found"
-    }
+    Self.subtitle(status, link: link, isSetUp: setup != .missing, staysReady: staysReady, prefersPhone: prefersPhone)
   }
 
   var hint: String? {
+    Self.hint(status, link: link, isSetUp: setup != .missing, cableOnly: via == .cable, wifiIsOn: wifiIsOn)
+  }
+
+  static func subtitle(_ status: Status, link: LinkState, isSetUp: Bool, staysReady: Bool, prefersPhone: Bool) -> String {
+    switch status {
+    case .off: return "Off"
+    case .helperDown: return isSetUp ? "The helper isn't running" : "Not set up yet"
+    case .unpaired: return "Not paired with an iPhone"
+    case let .using(carrier):
+      return "On via \(name(of: carrier)) · ↑ \(bytes(Double(link.up))) ↓ \(bytes(Double(link.down)))"
+    case .ready: return "Ready · iPhone in range"
+    case .standingBy:
+      guard staysReady || prefersPhone else { return "Standing by" }
+      if link.isSilent { return "Standing by · iPhone not answering" }
+      return link.isBeingAsked ? "Standing by · checking on the iPhone" : "Standing by · iPhone not in range"
+    case .connecting: return "Connecting to iPhone…"
+    case .searching: return "Looking for iPhone…"
+    case .notFound: return "iPhone not found"
+    case .notAnswering: return "Open Nothering P2P on your iPhone"
+    }
+  }
+
+  static func hint(_ status: Status, link: LinkState, isSetUp: Bool, cableOnly: Bool, wifiIsOn: Bool) -> String? {
     switch status {
     case .helperDown:
-      return setup == .missing ? "Set up the helper once to let this Mac use the iPhone." : "Set the helper up again to restart it."
+      return isSetUp ? "Set the helper up again to restart it." : "Set up the helper once to let this Mac use the iPhone."
     case .unpaired:
       return "Pair this Mac with the iPhone: it shows a code for Nothering P2P on the iPhone to scan."
+    case .notAnswering:
+      return "The iPhone doesn't answer: its app has most likely stopped. Open Nothering P2P on it, and keep the iPhone near the Mac or plug it in."
     case .searching, .notFound:
       if link.strangers > 0 { return "An iPhone in range isn't paired with this Mac. Pair it again, and scan the code on that iPhone." }
-      if via == .cable { return "Plug in the iPhone and open Nothering P2P on it." }
+      if cableOnly { return "Plug in the iPhone and open Nothering P2P on it." }
       if !wifiIsOn { return "Turn Wi-Fi on to reach the iPhone without a cable, or plug it in." }
       if status == .notFound { return "Open Nothering P2P on the iPhone, or plug it in." }
       return nil
     default:
       // A Mac set up before pairing goes on with the secret from then until it is paired.
       if link.key == "old" { return "Still on the key from before pairing. Pair iPhone… makes this Mac a key of its own; scan it once the iPhone has the new app." }
+      if status == .standingBy, link.isSilent { return "The iPhone doesn't answer: open Nothering P2P on it to have it ready when the network drops." }
       if !link.inSight, link.strangers > 0 { return "An iPhone in range isn't paired with this Mac." }
       return nil
     }
@@ -541,9 +568,10 @@ final class Monitor: ObservableObject {
     case .off: "Not in use"
     case let .using(carrier): "Connected, \(Self.name(of: carrier).lowercased())"
     case .ready, .connecting: "In range"
-    case .standingBy: staysReady ? "Not in range" : "Not looking"
+    case .standingBy: !staysReady ? "Not looking" : link.isSilent ? "Not answering" : link.isBeingAsked ? "Checking…" : "Not in range"
     case .searching: "Looking…"
     case .notFound: "Not found"
+    case .notAnswering: "Not answering"
     case .helperDown: "Unknown"
     case .unpaired: "Not paired"
     }
@@ -564,8 +592,8 @@ final class Monitor: ObservableObject {
 
   // MARK: Reading the files
 
-  private static func readLink() -> LinkState {
-    guard let data = FileManager.default.contents(atPath: stateFile),
+  static func readLink(at path: String) -> LinkState {
+    guard let data = FileManager.default.contents(atPath: path),
           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let updated = json["updated"] as? Double
     else { return LinkState() }
@@ -574,6 +602,9 @@ final class Monitor: ObservableObject {
     // restarts when a setting changes.
     state.fresh = Date().timeIntervalSince1970 - updated < 30
     state.inSight = state.fresh && (json["inSight"] as? Bool ?? false)
+    // A link from before these were written says neither, and is taken as it was then.
+    state.listed = state.fresh && (json["listed"] as? Bool ?? false)
+    state.unanswered = json["unanswered"] as? Int ?? 0
     state.carrier = json["carrier"] as? String ?? ""
     state.up = (json["up"] as? NSNumber)?.uint64Value ?? 0
     state.down = (json["down"] as? NSNumber)?.uint64Value ?? 0
@@ -671,7 +702,7 @@ enum StateSheet {
     (.ready, "On Wi-Fi, iPhone in range and ready"),
     (.standingBy, "On Wi-Fi, iPhone not in range"),
     (.connecting, "No network: looking for or connecting to the iPhone"),
-    (.notFound, "No network and no iPhone, or the helper isn't running"),
+    (.notFound, "No network and no iPhone, the iPhone's app not answering, or the helper isn't running"),
     (.off, "Switched off"),
   ]
 
@@ -787,7 +818,7 @@ struct Panel: View {
   }
 
   private var isError: Bool {
-    monitor.status == .notFound || monitor.status == .helperDown || monitor.status == .unpaired
+    monitor.status == .notFound || monitor.status == .notAnswering || monitor.status == .helperDown || monitor.status == .unpaired
   }
 
   private var details: some View {
@@ -872,6 +903,10 @@ enum Main {
   /// Besides running as the menu bar app:
   ///   --install, --uninstall     set up or remove the helper (asks for a password), then exit
   ///   --render-states FILE.png   draw every menu bar state, to check the icons
+  ///   --describe STATE.json none|wifi
+  ///                              print what the panel would say (its line, then its hint) for
+  ///                              a state file of the link's, with no network or on Wi-Fi: to
+  ///                              check the words without getting the Mac into that state
   ///   --render-pairing FILE.png  draw what Pair iPhone… shows, for a pairing made up on the
   ///                              spot and installed nowhere, and print its code: to check that
   ///                              the code on the screen reads back as the pairing
@@ -879,6 +914,13 @@ enum Main {
     let arguments = CommandLine.arguments
     if let index = arguments.firstIndex(of: "--render-states"), arguments.count > index + 1 {
       StateSheet.write(to: arguments[index + 1])
+      return
+    }
+    if let index = arguments.firstIndex(of: "--describe"), arguments.count > index + 2 {
+      let link = Monitor.readLink(at: arguments[index + 1])
+      let status = Status.of(link: link, tunnelOn: false, onNetwork: arguments[index + 2] != "none", prefersPhone: false, staysReady: true)
+      print(Monitor.subtitle(status, link: link, isSetUp: true, staysReady: true, prefersPhone: false))
+      print(Monitor.hint(status, link: link, isSetUp: true, cableOnly: false, wifiIsOn: true) ?? "")
       return
     }
     if let index = arguments.firstIndex(of: "--render-pairing"), arguments.count > index + 1 {

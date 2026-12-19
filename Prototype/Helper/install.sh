@@ -27,6 +27,11 @@ FLAGS="nothering-tun.auto-off nothering-link.standby-off nothering-tun.prefer-ph
 OWNER="${1:-$(stat -f %Su /dev/console)}"
 id -u "$OWNER" >/dev/null 2>&1 || OWNER=root
 FILES="tun helper.sh config.json no-quic.json sing-box nothering-p2p-link VERSION"
+# How many files the helper, and with it the link and sing-box, may hold open: a daemon starts
+# out with 256, and every connection the Mac makes through the iPhone is one in each of them.
+# The link raises its own limit when it starts, as far as the system lets a process go (10240);
+# this gives all three the same from the start, whatever they do themselves.
+FILES_LIMIT=10240
 
 [ "$(id -u)" -eq 0 ] || { echo "install.sh has to run as root: use Set Up in Nothering Link."; exit 1; }
 for f in $FILES; do [ -f "$SRC/$f" ] || { echo "missing from the app: $f"; exit 1; }; done
@@ -92,6 +97,8 @@ cat > "$PLIST" <<EOF
   <key>KeepAlive</key><true/>
   <key>AbandonProcessGroup</key><true/>
   <key>StandardErrorPath</key><string>$LOG</string>
+  <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>$FILES_LIMIT</integer></dict>
+  <key>HardResourceLimits</key><dict><key>NumberOfFiles</key><integer>$FILES_LIMIT</integer></dict>
 </dict>
 </plist>
 EOF

@@ -52,6 +52,10 @@ CACHEF="/var/db/nothering-tun.cache.db"
 FETH="feth2710"
 FETHIP="192.0.2.1"
 SBPAT="^[^ ]*/sing-box run -c [^ ]*nothering-tun/config[^ ]*[.]json"
+# What is fetched through the link to see that the iPhone reaches the internet: a page of
+# Apple's that is 68 bytes long, so that a slow connection passes as well as a fast one (its
+# front page is 250 KB).
+CHECK="https://www.apple.com/library/test/success.html"
 
 LINKPAT="^$DIR/nothering-p2p-link --secret-file"
 
@@ -97,6 +101,39 @@ answers() {
   ) 2>/dev/null
 }
 
+# How many seconds ago the link last heard from the iPhone, as the link reports it. 9999 when
+# it hasn't, or said its proxy was stopped. (The helper's own, in helper.sh, is the same.)
+heard_ago() {
+  local at
+  at=$(plutil -extract answered raw -o - "$STATE" 2>/dev/null) || { echo 9999; return; }
+  at=${at%%.*}
+  case "$at" in "" | 0 | *[!0-9]*) echo 9999 ;; *) echo $(($(date +%s) - at)) ;; esac
+}
+
+# Whether the internet is reached through the link, over the iPhone's cellular.
+#
+# A request the iPhone can't serve yet (its cellular not ready the moment its app was opened,
+# say) doesn't come good by being waited on: the iPhone gives up on it after 15 seconds, while
+# a new request, made once it is ready, goes through at once. On Dec 19 two tries were waited
+# out for 10 seconds each before the third got through, and turning on took 30 seconds
+# instead of 3.
+#
+# So when the link has just heard from the iPhone, which is when the helper turns the
+# interface on, a try gets 4 seconds and the next follows a second later: five of them, 24
+# seconds at most. Without word from the iPhone lately (tun on by hand), the link may have to
+# find it first, and a try gets the 10 seconds it always had.
+# Prototype/Tests/tun_test.sh checks this.
+reaches_internet() {
+  local each=10 gap=2 tries=3 n=0
+  if [ "$(heard_ago)" -le 15 ]; then each=4; gap=1; tries=5; fi
+  while [ "$n" -lt "$tries" ]; do
+    n=$((n + 1))
+    curl -s -o /dev/null --max-time "$each" --socks5-hostname "127.0.0.1:$PORT" "$CHECK" && return 0
+    [ "$n" -lt "$tries" ] && sleep "$gap"
+  done
+  return 1
+}
+
 # What carries the link right now, as the link itself reports it: wireless or cable.
 link_name() {
   local c; c="$(plutil -extract carrier raw -o - "$STATE" 2>/dev/null)"
@@ -110,7 +147,14 @@ status() {
   else
     echo "Helper: not running"
   fi
-  if answers; then echo "iPhone: answering ($(link_name))"; else echo "iPhone: not answering"; fi
+  if answers; then
+    echo "iPhone: answering ($(link_name))"
+  elif [ "$(plutil -extract listed raw -o - "$STATE" 2>/dev/null)" = true ]; then
+    # Listed by the system, which may be what it remembered, and no answer from it.
+    echo "iPhone: listed, and not answering (open Nothering P2P on it if its app has stopped)"
+  else
+    echo "iPhone: not answering"
+  fi
   # Which key the iPhone answers to: this Mac's pairing, or the secret from before pairing.
   if [ ! -s "$DIR/p2p-secret" ]; then
     echo "Key: none (choose Pair iPhone… in Nothering Link)"
@@ -163,13 +207,8 @@ up() {
   note "on (user $user)"
   link_up || { echo "The link isn't running on the Mac (the helper starts it)."; exit 2; }
 
-  # The phone has to answer before the Mac's traffic is pointed at it.
-  local reached=""
-  for _ in 1 2 3; do
-    if curl -s -o /dev/null --max-time 10 --socks5-hostname "127.0.0.1:$PORT" https://www.apple.com; then reached=1; break; fi
-    sleep 2
-  done
-  if [ -z "$reached" ]; then
+  # The phone has to reach the internet before the Mac's traffic is pointed at it.
+  if ! reaches_internet; then
     echo "The iPhone isn't answering. Open Nothering P2P on it, then try again."
     exit 3
   fi

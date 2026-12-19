@@ -89,8 +89,9 @@ final class PhoneLinks {
   /// otherwise). The radio stays busy while a connection is open, so an unused link holds none,
   /// as before. While the link is in use, the event stream is what keeps one connection open.
   private let idleTimeout: TimeInterval
-  /// How long the iPhone gets to answer a new connection's greeting.
-  static let answerTimeout: TimeInterval = 10
+  /// How long a new connection gets to come up and have its greeting answered (10 seconds,
+  /// unless a test says otherwise).
+  private let answerTimeout: TimeInterval
   /// How long the cable is left alone after it was tried (30 seconds, unless a test says
   /// otherwise), so that paths which keep changing don't cost a connection each time.
   private let settleTime: TimeInterval
@@ -124,6 +125,10 @@ final class PhoneLinks {
   /// Called when the connections on the radio have made way for one by the cable. Whoever holds
   /// a stream that never ends by itself can open it again, on the cable.
   var onMoved: (() -> Void)?
+  /// Called when an ordinary connection came to nothing: it didn't come up, its greeting went
+  /// unanswered, or the iPhone went silent on it. A try at the cable doesn't count: nothing
+  /// was given up for it.
+  var onMissed: (() -> Void)?
 
   /// The key the iPhone last answered to, by what it is called. Nil until it has answered.
   private(set) var answeredKey: String?
@@ -145,6 +150,7 @@ final class PhoneLinks {
     offersMultiplexing: Bool = true,
     idleTimeout: TimeInterval = 10,
     settleTime: TimeInterval = 30,
+    answerTimeout: TimeInterval = 10,
     carrier: @escaping (NWConnection) -> PeerTransport.Carrier? = PeerTransport.carrier(of:),
     connect: @escaping (_ missed: Int, _ byCable: Bool) -> (connection: NWConnection, key: String)?
   ) {
@@ -152,6 +158,7 @@ final class PhoneLinks {
     self.offersMultiplexing = offersMultiplexing
     self.idleTimeout = idleTimeout
     self.settleTime = settleTime
+    self.answerTimeout = answerTimeout
     self.carrier = carrier
     self.connect = connect
   }
@@ -172,6 +179,16 @@ final class PhoneLinks {
     return request
   }
 
+  /// Asks the iPhone whether it is there, on the link's own account: a connection is brought up
+  /// and greeted as for a session, with nobody waiting for it. `onAnswered` or `onMissed` says
+  /// how it went. One that an iPhone takes up multiplexing on stays, for the next streams, and
+  /// is closed like any other once it has been idle; otherwise it is closed at once. Nothing is
+  /// done while a connection is coming up already: that one says as much.
+  func probe() {
+    guard attempts.isEmpty else { return }
+    attempt()
+  }
+
   /// A session's greeting went unanswered on a stream for as long as it waits. The iPhone's
   /// proxy answers a greeting at once, so if nothing at all came over that connection meanwhile,
   /// the connection is what is wrong: an iPhone that went out of range leaves it open until TCP
@@ -182,13 +199,14 @@ final class PhoneLinks {
   /// was put on it. The next session makes a new connection, as every session did before
   /// connections were shared.
   func unanswered(on connection: NWConnection) {
-    let quiet = { (link: Link) in Date().timeIntervalSince(link.heard) >= Self.answerTimeout - 1 }
+    let quiet = { [answerTimeout] (link: Link) in Date().timeIntervalSince(link.heard) >= answerTimeout - 1 }
     guard let link = links.first(where: { $0.connection.connection === connection }), quiet(link) else { return }
     let silent = links.filter { quiet($0) && $0.carrier == link.carrier }
     log?("nothing from the iPhone for \(Int(Date().timeIntervalSince(link.heard))) seconds, and a session unanswered: dropping \(silent.count) connection(s)")
     for link in silent {
       link.connection.close()
     }
+    onMissed?()
   }
 
   /// The Mac was asleep for long enough that the iPhone has given up on every connection there
@@ -378,6 +396,7 @@ final class PhoneLinks {
         if !byCable {
           PeerTransport.onFailure?("\(connection.endpoint) failed: \(error)")
           missed += 1
+          onMissed?()
         }
         failed(connection)
       case .waiting(let error):
@@ -395,16 +414,18 @@ final class PhoneLinks {
     connection.start(queue: queue)
     // An iPhone that went out of range leaves the connection waiting forever, and so does one
     // that refuses the key.
-    queue.asyncAfter(deadline: .now() + Self.answerTimeout) { [weak self] in
+    queue.asyncAfter(deadline: .now() + answerTimeout) { [weak self] in
       guard let self, attempts[id] != nil else { return }
       if connection.state != .ready, !byCable {
         missed += 1
         // Said once a minute at most: while the iPhone is out of reach, every session runs into it.
         if Date().timeIntervalSince(missLogged) > 60 {
           missLogged = Date()
-          log?("no connection to the iPhone with key \(key) in \(Int(Self.answerTimeout)) seconds")
+          log?("no connection to the iPhone with key \(key) in \(Int(answerTimeout)) seconds")
         }
       }
+      // One that came up and whose greeting went unanswered is as much of a miss.
+      if !byCable { onMissed?() }
       failed(connection)
     }
   }
@@ -416,7 +437,7 @@ final class PhoneLinks {
     let greeting: [UInt8] = offersMultiplexing ? [0x05, 0x02, 0x00, PeerTransport.multiplexMethod] : [0x05, 0x01, 0x00]
     connection.send(content: Data(greeting), completion: .contentProcessed { [weak self] error in
       guard let self, attempts[id] != nil else { return }
-      guard error == nil else { return failed(connection) }
+      guard error == nil else { return ungreeted(connection) }
       connection.receive(minimumIncompleteLength: 2, maximumLength: 2) { [weak self] data, _, _, _ in
         guard let self, attempts[id] != nil else { return }
         let reply = data.map { [UInt8]($0) }
@@ -433,10 +454,16 @@ final class PhoneLinks {
           attempts[id] = nil
           single(connection)
         default:
-          failed(connection)
+          ungreeted(connection)
         }
       }
     })
+  }
+
+  /// A connection came up, and went again without the iPhone answering its greeting.
+  private func ungreeted(_ connection: NWConnection) {
+    if cable != ObjectIdentifier(connection) { onMissed?() }
+    failed(connection)
   }
 
   /// The iPhone multiplexes: the connection carries everyone who was waiting, and whoever comes next.

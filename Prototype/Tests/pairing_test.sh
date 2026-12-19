@@ -114,6 +114,9 @@ check "a switch that was on stays on" test -e "$T/conf/nothering-tun.prefer-phon
 check "and the connect-via setting is kept" is "$(cat "$T/conf/nothering-link.via")" wireless
 check "but a link in its place is not followed" test ! -e "$T/conf/nothering-tun.auto-off"
 check "the log is readable by root and administrators only" is "$(mode "$T/log")" 640
+check "the daemon's settings are well formed" plutil -lint -s "$T/helper.plist"
+check "and let the helper and what it starts hold 10240 files open" is \
+  "$(plutil -extract SoftResourceLimits.NumberOfFiles raw -o - "$T/helper.plist")/$(plutil -extract HardResourceLimits.NumberOfFiles raw -o - "$T/helper.plist")" 10240/10240
 
 # A Mac set up before pairing, updated: the secret from then is still its key.
 printf '%s' "$OLD" > "$KEYS"

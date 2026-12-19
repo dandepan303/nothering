@@ -68,6 +68,29 @@ heard_ago() {
   case "$at" in "" | 0 | *[!0-9]*) echo 9999 ;; *) echo $(($(date +%s) - at)) ;; esac
 }
 
+# What the link last said of itself in its state file, for the log: how full it is and got, when
+# it last took a client off its local port, how many it couldn't take, and how old the file is.
+# The file is written over every few seconds and removed when the link stops, so what it said
+# when the iPhone stopped answering, or when the link was stopped, is kept here.
+link_said() {
+  local now active peak at dropped code limit said
+  [ -s "$STATE" ] || { echo "no state file"; return; }
+  now=$(date +%s)
+  # A whole number from the state file, or nothing: a link from before a number doesn't say it.
+  number() { local v; v=$(plutil -extract "$1" raw -o - "$STATE" 2>/dev/null) || return 0; v=${v%%.*}; case "$v" in "" | *[!0-9]*) ;; *) echo "$v" ;; esac; }
+  ago() { local at; at=$(number "$1"); [ "${at:-0}" -gt 0 ] && echo "$((now - at)) s ago"; }
+  active=$(number active); said="${active:-?} sessions open"
+  peak=$(number peak)
+  [ -n "$peak" ] && said="$said, $peak at most$(at=$(ago peakAt); echo "${at:+ ($at)}")"
+  if [ -n "$(number accepted)" ]; then at=$(ago accepted); said="$said; last took a client ${at:-never}"; fi
+  dropped=$(number acceptFailures); code=$(number acceptError)
+  [ "${dropped:-0}" -gt 0 ] && said="$said; $dropped it couldn't take (errno ${code:-?})"
+  limit=$(number fileLimit)
+  [ -n "$limit" ] && said="$said; $limit open files allowed"
+  at=$(ago updated)
+  echo "$said; state written ${at:-at no time it says}"
+}
+
 # When the Mac last woke from sleep, in seconds since 1970, as the system says. A wake with the
 # screen dark counts: the helper runs in those too. 0 when it hasn't slept since it started up.
 woke_at() {
@@ -107,8 +130,8 @@ link_start() {
 link_stop() {
   link_running || return 0
   pkill -f "^$LINK --secret-file"
+  log "link: stopped. It last said: $(link_said)"
   rm -f "$STATE"
-  log "link: stopped"
 }
 
 # A Mac set up before pairing keeps the secret from then below its pairing, so that an iPhone
@@ -203,6 +226,7 @@ while :; do
     fi
     if [ "$missed" -ge 2 ]; then
       log "iPhone stopped answering: turning off"
+      log "the link said: $(link_said)"
       "$TUN" off >/dev/null 2>&1
       missed=0
     fi

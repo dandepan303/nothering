@@ -72,6 +72,7 @@ expected=(
   "-- the link is busy"
   "-- the iPhone is gone"
   "iPhone stopped answering: turning off"
+  "the link said"
   "-- the iPhone is back"
   "no network and the iPhone answers: turning on"
   "-- the Mac goes to sleep on an ask that went unanswered"
@@ -85,6 +86,7 @@ expected=(
   "the Mac woke: the iPhone gets 15 seconds to answer again"
   "-- it has been awake for 20 seconds"
   "iPhone stopped answering: turning off"
+  "the link said"
   "-- Wi-Fi joins"
   "-- use the iPhone even on Wi-Fi is switched on"
   "the iPhone answers: turning on in place of Wi-Fi or Ethernet"
@@ -97,11 +99,33 @@ expected=(
 sed -E 's/^\[[^]]*\] helper: //' "$T/log" | grep -v '^started$' > "$T/said"
 printf '%s\n' "${expected[@]}" > "$T/expected"
 # Every line the helper wrote has to be one that was expected, in order, and nothing else.
-if diff <(sed -E 's/(-- [^:,]*).*/\1/' "$T/said") <(sed -E 's/(-- [^:,]*).*/\1/' "$T/expected") > "$T/diff"; then
+if diff <(sed -E 's/(-- [^:,]*).*/\1/; s/^(the link said):.*/\1/' "$T/said") <(sed -E 's/(-- [^:,]*).*/\1/' "$T/expected") > "$T/diff"; then
   echo "helper: ok (${#expected[@]} decisions as expected)"
 else
   echo "helper: FAILED"; cat "$T/diff"; echo "--- it said:"; cat "$T/said"; exit 1
 fi
+
+# What the link said of itself goes in the log when the iPhone stops answering (the state file
+# is gone or written over by the time anyone looks): read here off a state file as the link
+# writes it, off one from a link before these numbers, and with none.
+{ sed -n '/^link_said() {/,/^}/p' "$HELPER_SH"; } > "$T/said.sh"
+now=$(date +%s)
+echo "{\"active\":212,\"peak\":251,\"peakAt\":$((now - 40)),\"accepted\":$((now - 31)),\"acceptFailures\":57,\"acceptError\":24,\"fileLimit\":256,\"updated\":$((now - 3)).52}" > "$T/full.json"
+echo "{\"active\":3,\"updated\":$((now - 1)).2,\"answered\":0}" > "$T/old.json"
+fail=""
+got=$(STATE="$T/full.json" bash -c ". '$T/said.sh'; link_said")
+want="^212 sessions open, 251 at most \\(4[0-2] s ago\\); last took a client 3[1-3] s ago; 57 it couldn't take \\(errno 24\\); 256 open files allowed; state written [3-5] s ago\$"
+[[ "$got" =~ $want ]] || fail="a full state reads: $got"
+echo "{\"active\":0,\"peak\":0,\"peakAt\":0,\"accepted\":0,\"acceptFailures\":0,\"acceptError\":0,\"fileLimit\":10240,\"updated\":$((now - 2)).1}" > "$T/idle.json"
+got=$(STATE="$T/idle.json" bash -c ". '$T/said.sh'; link_said")
+want="^0 sessions open, 0 at most; last took a client never; 10240 open files allowed; state written [2-4] s ago\$"
+[[ "$got" =~ $want ]] || fail="${fail:+$fail; }a link that has taken no client reads: $got"
+got=$(STATE="$T/old.json" bash -c ". '$T/said.sh'; link_said")
+want="^3 sessions open; state written [1-3] s ago\$"
+[[ "$got" =~ $want ]] || fail="${fail:+$fail; }a state from before these numbers reads: $got"
+got=$(STATE="$T/none.json" bash -c ". '$T/said.sh'; link_said")
+[ "$got" = "no state file" ] || fail="${fail:+$fail; }no state file reads: $got"
+if [ -z "$fail" ]; then echo "link said: ok"; else echo "link said: FAILED  $fail"; exit 1; fi
 
 # Every line the helper writes is stamped ISO 8601 UTC, as the link and tun stamp theirs.
 grep -Ev '^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\] helper: ' "$T/log" > "$T/unstamped" || true

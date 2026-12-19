@@ -74,7 +74,12 @@ func readKeys() -> [PeerTransport.Key]? {
   return keys.isEmpty ? nil : keys
 }
 guard var keys = readKeys() else { fail("the key file can't be read, or holds no key: pair an iPhone from Nothering Link") }
+// Every local client is a socket, and a process starts out allowed 256 open files. The limit is
+// raised as far as it goes, and said, so that the log shows what the link really runs with.
 PeerTransport.raiseFileLimit()
+var fileLimit = rlimit()
+getrlimit(RLIMIT_NOFILE, &fileLimit)
+log("open files allowed: \(fileLimit.rlim_cur)")
 // The tests look for a service of their own, so they never meet a real iPhone (nor the real link them).
 let serviceType = ProcessInfo.processInfo.environment["NOTHERING_P2P_SERVICE"] ?? PeerTransport.serviceType
 
@@ -121,22 +126,50 @@ var strangers = 0
 var lastPhone: Phone?
 var lastSeen = Date.distantPast
 let grace: TimeInterval = 20
+/// Whether the iPhone counts as in sight: it is listed, and the last word from it was an
+/// answer (see `Sight`). What is listed may be what the system remembered from before a sleep.
+var sighting = Sight()
 /// Whether the iPhone is in sight, as the log and the state file say it. Bonjour drops it and
 /// finds it again every few seconds at times (with the Mac waking briefly in the background), so
-/// a change is only said once it has held for half a minute; the link itself goes by what is in
-/// sight right now. The first sighting is said at once.
+/// a change that comes of the list is only said once it has held for half a minute; the link
+/// itself goes by what is listed right now. The first sighting is said at once, and so is what
+/// the link knows for certain: that the iPhone answered, or didn't.
 var saysInSight = false
 var everInSight = false
 var sightChanged = Date.distantPast
 let sightHold = ProcessInfo.processInfo.environment["NOTHERING_P2P_SIGHT_HOLD"].flatMap { TimeInterval($0) } ?? 30
-func settleSight() {
-  let inSight = !phones.isEmpty
+func settleSight(certain: Bool = false) {
+  let inSight = sighting.isInSight
   guard inSight != saysInSight else { return }
-  guard !everInSight || Date().timeIntervalSince(sightChanged) >= sightHold else { return }
+  guard certain || !everInSight || Date().timeIntervalSince(sightChanged) >= sightHold else { return }
   saysInSight = inSight
   everInSight = everInSight || inSight
-  log(inSight ? "iPhone in sight (key \(keys[phones[0].keys[0]].label))" : "iPhone out of sight")
+  if inSight {
+    log("iPhone in sight (key \(keys[phones[0].keys[0]].label))")
+  } else if sighting.isListed {
+    log("iPhone listed, and not answering: not in sight until it answers (its app may have stopped: open Nothering P2P on it)")
+  } else {
+    log("iPhone out of sight")
+  }
 }
+
+/// Whether someone is at the Mac: its last wake was one with the screen on. While it sleeps
+/// the Mac wakes by itself for a few seconds at a time, and nobody reads its menu bar then.
+/// (The tests say which it is, whatever the Mac they run on is doing.)
+let attendedOverride = ProcessInfo.processInfo.environment["NOTHERING_P2P_ATTENDED"].map { $0 == "1" }
+func isAttended() -> Bool {
+  if let attendedOverride { return attendedOverride }
+  func ticks(_ name: String) -> UInt64? {
+    var value: UInt64 = 0
+    var size = MemoryLayout<UInt64>.size
+    return sysctlbyname(name, &value, &size, nil, 0) == 0 ? value : nil
+  }
+  guard let woke = ticks("kern.wake_abs_time"), let active = ticks("kern.useractive_abs_time") else { return true }
+  return active >= woke
+}
+
+// How long a connection gets to come up: 10 seconds, which the tests don't wait out every time.
+let answerTime = ProcessInfo.processInfo.environment["NOTHERING_P2P_ANSWER"].flatMap { TimeInterval($0) } ?? 10
 
 var pipes: [ObjectIdentifier: ClientSession] = [:]
 /// What carried the most recent session, and when: the link has no carrier until it's used.
@@ -149,12 +182,49 @@ var lastClient = Date.distantPast
 var bytesUp: UInt64 = 0
 var bytesDown: UInt64 = 0
 var connections: UInt64 = 0
+/// The most sessions that were open at once since the link started, and when. The state file is
+/// written over every few seconds: this is what tells afterwards how full the link got.
+var peakActive = 0
+var peakAt = Date.distantPast
+
+/// What the local port's own queue knows: when a client was last taken off it, and how often
+/// one couldn't be. Kept under a lock, since the link's queue reads it for the state file,
+/// and so that it goes on being true while the link's queue is busy or stuck.
+final class AcceptTally {
+  private let lock = NSLock()
+  private var last = Date.distantPast
+  private var failures = 0
+  private var code: Int32 = 0
+  private var unsaid = 0
+  private var said = Date.distantPast
+
+  func accepted() {
+    lock.withLock { last = Date() }
+  }
+
+  /// Counts a client that couldn't be taken. Returns how many there were since it was last
+  /// said, once every 10 seconds at most: while it lasts, it happens to every client.
+  func failed(_ errno: Int32) -> Int? {
+    lock.withLock {
+      failures += 1
+      code = errno
+      unsaid += 1
+      guard Date().timeIntervalSince(said) >= 10 else { return nil }
+      said = Date()
+      defer { unsaid = 0 }
+      return unsaid
+    }
+  }
+
+  var snapshot: (last: Date, failures: Int, code: Int32) {
+    lock.withLock { (last, failures, code) }
+  }
+}
+let acceptTally = AcceptTally()
 
 // Look for the iPhone's service, on peer-to-peer Wi-Fi as well as any network or cable both are on.
 let browseParameters = NWParameters()
 browseParameters.includePeerToPeer = via != "cable" // cable only: leave the peer-to-peer radio alone
-// With each iPhone comes what it advertises: the IDs of the pairings it holds.
-let browser = NWBrowser(for: .bonjourWithTXTRecord(type: serviceType, domain: nil), using: browseParameters)
 /// Takes stock of the iPhones in sight: which are this Mac's, and which key each takes.
 func sight(_ results: Set<NWBrowser.Result>) {
   var found: [Phone] = []
@@ -170,6 +240,7 @@ func sight(_ results: Set<NWBrowser.Result>) {
   if found != phones { settledKey = nil }
   phones = found
   strangers = unpaired
+  sighting.listed(!found.isEmpty)
   if let phone = found.first {
     lastPhone = phone
     lastSeen = Date()
@@ -177,14 +248,57 @@ func sight(_ results: Set<NWBrowser.Result>) {
     lastSeen = Date() // the grace period starts when it vanishes
   }
 }
-browser.browseResultsChangedHandler = { results, _ in sight(results) }
-browser.stateUpdateHandler = { state in
-  if case .failed(let error) = state {
-    log("browsing failed: \(error)")
-    exit(1) // launchd starts it again
+/// Starts looking. With each iPhone comes what it advertises: the IDs of the pairings it holds.
+func browse() -> NWBrowser {
+  let browser = NWBrowser(for: .bonjourWithTXTRecord(type: serviceType, domain: nil), using: browseParameters)
+  browser.browseResultsChangedHandler = { results, _ in sight(results) }
+  browser.stateUpdateHandler = { state in
+    if case .failed(let error) = state {
+      log("browsing failed: \(error)")
+      exit(1) // launchd starts it again
+    }
   }
+  browser.start(queue: queue)
+  return browser
 }
-browser.start(queue: queue)
+var browser = browse()
+
+/// Connections to what is listed keep coming to nothing: the link stops going by it. It lets go
+/// of what it was told, the iPhone it remembers included, and starts looking from scratch, so
+/// that the next connection is made to what is found from here on. What the system itself
+/// remembers is beyond the link's reach: if it hands the same listing over again, that is
+/// tried again, and is still not counted as in sight until it answers.
+func lookAfresh() {
+  browser.browseResultsChangedHandler = nil
+  browser.stateUpdateHandler = nil
+  browser.cancel()
+  if !phones.isEmpty { sightChanged = Date() }
+  phones = []
+  lastPhone = nil
+  settledKey = nil
+  sighting.lookingBegan()
+  browser = browse()
+}
+
+/// A connection to the iPhone came to nothing. While the iPhone is being heard from on other
+/// connections it is plainly there, and the one that failed says nothing about that: in a
+/// burst, the connections that don't get through all give up at the same moment.
+func missedPhone() {
+  guard Date().timeIntervalSince(lastAnswered) >= answerTime else { return }
+  let wasDoubted = sighting.isDoubted
+  let afresh = sighting.missed()
+  if !wasDoubted, sighting.isDoubted { settleSight(certain: true) }
+  guard afresh else { return }
+  log("\(sighting.unanswered) connections to the iPhone in a row came to nothing: looking for it afresh (if its app has stopped, open Nothering P2P on the iPhone)")
+  lookAfresh()
+}
+
+/// The iPhone answered, or sent something: it is there.
+let heardPhone = {
+  guard sighting.isDoubted || sighting.unanswered > 0 else { return }
+  sighting.answered()
+  settleSight(certain: true)
+}
 
 /// A connection to the iPhone as it was last seen, which stays usable for a short while after it
 /// goes out of sight. Nil once it has been out of sight for longer.
@@ -213,13 +327,18 @@ var phoneStopped = false
 // minute, and a connection without a stream for 10 seconds. The tests don't wait that long.
 let lingerOverride = ProcessInfo.processInfo.environment["NOTHERING_P2P_IDLE"].flatMap { TimeInterval($0) }
 let watchLinger = lingerOverride ?? 30
-let links = PhoneLinks(queue: queue, offersMultiplexing: multiplexes, idleTimeout: lingerOverride ?? 10, connect: connectToPhone)
+let links = PhoneLinks(queue: queue, offersMultiplexing: multiplexes, idleTimeout: lingerOverride ?? 10, answerTimeout: answerTime, connect: connectToPhone)
 links.log = { log($0) }
-links.onAnswered = { label in settledKey = keys.firstIndex { $0.label == label } }
+links.onAnswered = { label in
+  settledKey = keys.firstIndex { $0.label == label }
+  heardPhone()
+}
 // Whatever arrives on a connection that is shared says the iPhone is there, whoever it is for.
 links.onHeard = {
   if !phoneStopped { lastAnswered = Date() }
+  heardPhone()
 }
+links.onMissed = { missedPhone() }
 
 // The iPhone's proxy says on its event stream when it is stopped or its app is closed.
 let watch = PhoneWatch(queue: queue, open: links.open, onEvent: { event in
@@ -246,11 +365,16 @@ func accept(_ fd: Int32) {
   }
   id = ObjectIdentifier(pipe)
   pipes[ObjectIdentifier(pipe)] = pipe
+  if pipes.count > peakActive {
+    peakActive = pipes.count
+    peakAt = Date()
+  }
   pipe.onReady = { peer in
     connections += 1
     carrierSeen = Date()
     lastAnswered = Date()
     phoneStopped = false
+    heardPhone()
     let now = PeerTransport.carrier(of: peer)
     if now != carrier, let now {
       log("link carried by \(now.rawValue)")
@@ -263,13 +387,21 @@ func accept(_ fd: Int32) {
     } else {
       bytesDown += UInt64(count)
       if !phoneStopped { lastAnswered = Date() }
+      heardPhone()
     }
   }
   pipe.start()
 }
 let listener: LocalListener
 do {
-  listener = try LocalListener(port: port) { fd in queue.async { accept(fd) } }
+  listener = try LocalListener(port: port, onAccept: { fd in
+    acceptTally.accepted()
+    queue.async { accept(fd) }
+  }, onFailure: { code in
+    // Said from the port's own queue: the link's may be what is stuck.
+    guard let count = acceptTally.failed(code) else { return }
+    log("\(count) local client(s) couldn't be taken, and were dropped: \(String(cString: strerror(code))) (errno \(code)). Open files allowed: \(fileLimit.rlim_cur)")
+  })
   log("serving the iPhone's proxy on 127.0.0.1:\(port)")
 } catch {
   fail("can't listen on 127.0.0.1:\(port): \(error)")
@@ -329,6 +461,14 @@ func timeAsleep() -> TimeInterval {
 let sleepThatDrops: TimeInterval = 20
 
 func woke(after asleep: TimeInterval) {
+  // What is listed is what the system knew before the sleep. It counts as in sight again once
+  // the iPhone has answered: the connection made below asks it, or else the link's own (see
+  // the timer that keeps the event stream).
+  sighting.woke()
+  if saysInSight {
+    saysInSight = false
+    log("the Mac woke: the iPhone counts as in sight again once it answers")
+  }
   let wasInUse = Date().timeIntervalSince(lastClient) - asleep < watchLinger
   guard wasInUse || !pipes.isEmpty || links.connectionCount > 0 else { return }
   log("the Mac was asleep for \(Int(asleep)) seconds: dropping \(pipes.count) session(s) and \(links.connectionCount) connection(s)\(wasInUse ? ", and connecting again" : "")")
@@ -364,6 +504,11 @@ let watchTimer = DispatchSource.makeTimerSource(queue: queue)
 watchTimer.schedule(deadline: .now() + 1, repeating: 1)
 watchTimer.setEventHandler {
   watch.want(Date().timeIntervalSince(lastClient) < watchLinger)
+  // An iPhone that is listed and hasn't answered (since the Mac woke, or at all) is asked.
+  if sighting.askIsDue(attended: isAttended()) {
+    sighting.didAsk()
+    links.probe()
+  }
   settleSight()
 }
 watchTimer.resume()
@@ -381,10 +526,16 @@ if let stateFile {
   timer.schedule(deadline: .now(), repeating: 1)
   timer.setEventHandler {
     let inSight = saysInSight
+    let taken = acceptTally.snapshot
     // A carrier is only as fresh as the last connection it carried.
     let current = Date().timeIntervalSince(carrierSeen) < 30 ? carrier?.rawValue ?? "" : ""
     var state: [String: Any] = [
       "inSight": inSight,
+      // Whether the system lists an iPhone of this Mac's at all, answering or not, and how many
+      // connections to it in a row have come to nothing. Listed, not in sight and unanswered:
+      // its app has most likely stopped, and the menu bar says to open it.
+      "listed": sighting.isListed,
+      "unanswered": sighting.unanswered,
       "carrier": current,
       // When the iPhone was last heard from (0: not yet, or it said it stopped). The helper goes
       // by this before it opens a connection of its own to ask.
@@ -392,6 +543,17 @@ if let stateFile {
       "watching": watch.isOpen,
       "active": pipes.count,
       "pending": pipes.values.filter(\.isPending).count,
+      // How full the link got: the most sessions open at once since it started, and when (0:
+      // none yet). And its local port: when a client was last taken off it (0: none yet), how
+      // many couldn't be, the last reason (an errno; 24 is "too many open files"), and how
+      // many files the link may hold open. The helper puts these in the log when the iPhone
+      // stops answering and when it stops the link, since this file doesn't outlast either.
+      "peak": peakActive,
+      "peakAt": max(peakAt.timeIntervalSince1970.rounded(), 0),
+      "accepted": max(taken.last.timeIntervalSince1970.rounded(), 0),
+      "acceptFailures": taken.failures,
+      "acceptError": taken.code,
+      "fileLimit": fileLimit.rlim_cur,
       "connections": connections,
       // Whether sessions share connections to the iPhone, how many of those are open, and how
       // many streams they carry. With an iPhone from before multiplexing: false, 0 and 0.

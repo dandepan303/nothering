@@ -2,7 +2,8 @@ import Foundation
 import Network
 
 // Checks for PhoneLinks, run by Tests/run.sh: what the link does when the system says there is
-// a better path to the iPhone, and when the Mac has been asleep.
+// a better path to the iPhone, when the Mac has been asleep, and when it asks the iPhone on its
+// own account or a connection comes to nothing.
 //
 // The iPhone's end is played here, on loopback, over plain TCP: nothing is advertised and
 // nothing is looked up. It listens on two ports. A connection to the first counts as one over
@@ -108,11 +109,16 @@ final class World {
   /// How many times the link asked for a connection by the cable.
   var cableAsked = 0
   var moved = 0
+  /// How many connections the iPhone answered, and how many came to nothing.
+  var answered = 0
+  var missed = 0
+  /// An ordinary connection goes to a port nobody listens on, as to an iPhone that isn't there.
+  var radioIsDead = false
   private static let onQueue = DispatchSpecificKey<Bool>()
 
   /// `ordinary` is what an ordinary connection counts as. `cableAllowed` is off when the
   /// setting says wireless only.
-  init(settleTime: TimeInterval = 30, ordinary: PeerTransport.Carrier = .wireless, cableAllowed: Bool = true) {
+  init(settleTime: TimeInterval = 30, answerTimeout: TimeInterval = 10, ordinary: PeerTransport.Carrier = .wireless, cableAllowed: Bool = true) {
     queue.setSpecific(key: Self.onQueue, value: true)
     radio = Path(queue: queue)
     cable = Path(queue: queue)
@@ -121,6 +127,7 @@ final class World {
     links = PhoneLinks(
       queue: queue,
       settleTime: settleTime,
+      answerTimeout: answerTimeout,
       carrier: { connection in
         if case .hostPort(_, let port) = connection.endpoint, port == cablePort { return .cable }
         return ordinary
@@ -130,11 +137,13 @@ final class World {
           cableAsked += 1
           guard cableAllowed else { return nil }
         }
-        return (NWConnection(host: "127.0.0.1", port: byCable ? cablePort : radioPort, using: .tcp), "test")
+        return (NWConnection(host: "127.0.0.1", port: byCable ? cablePort : radioIsDead ? 9 : radioPort, using: .tcp), "test")
       }
     )
     links.log = { [unowned self] in said.append($0) }
     links.onMoved = { [unowned self] in moved += 1 }
+    links.onAnswered = { [unowned self] _ in answered += 1 }
+    links.onMissed = { [unowned self] in missed += 1 }
   }
 
   /// Runs `body` on the link's queue, where everything of the link's is used.
@@ -384,6 +393,71 @@ func everythingIsDroppedAfterASleep() {
   check(fourth?.echoes("four") ?? false, "the session after it gets a stream, on a connection made afresh")
 }
 
+// MARK: - Asking, and missing
+
+/// The link asks the iPhone on its own account: a connection nobody is waiting for.
+func theLinkAsksOnItsOwnAccount() {
+  let world = World()
+  world.on { world.links.probe() }
+  check(world.wait { world.answered == 1 }, "asked with nobody waiting, the iPhone answers, and the link says so")
+  check(world.on { world.links.connectionCount == 1 && world.links.streamCount == 0 && world.missed == 0 },
+        "the connection stays, with no stream on it, and nothing counts as missed")
+  let session = Session.open(world)
+  check(session?.echoes("on it") ?? false, "the next session gets a stream")
+  check(world.on { world.radio.arrived } == 1, "on that connection: no second one was made")
+
+  // While a connection is coming up, asking again adds nothing.
+  let quiet = World(answerTimeout: 1)
+  quiet.on {
+    quiet.radio.manner = .silent
+    quiet.links.probe()
+    quiet.links.probe()
+  }
+  let waiting = Session(quiet)
+  check(quiet.wait { quiet.radio.arrived == 1 } && !quiet.on { waiting.isAnswered }, "asked twice, and by a session, while one connection is coming up: one connection")
+  check(quiet.wait { quiet.missed == 1 }, "its greeting goes unanswered: one miss, not three")
+  check(quiet.on { waiting.isAnswered && waiting.way == nil }, "and the session is told there is no way to the iPhone")
+}
+
+/// Every way an ordinary connection can come to nothing counts as a miss, once.
+func whatCountsAsAMiss() {
+  // The connection never comes up: nobody listens where the iPhone was.
+  var world = World(answerTimeout: 1)
+  world.on {
+    world.radioIsDead = true
+    world.links.probe()
+  }
+  check(world.wait { world.missed == 1 }, "a connection that doesn't come up is a miss")
+  usleep(300_000)
+  check(world.on { world.missed == 1 && world.answered == 0 && world.links.connectionCount == 0 }, "one miss for one connection, and nothing is kept of it")
+
+  // It comes up and is closed before the greeting is answered.
+  world = World(answerTimeout: 1)
+  world.on {
+    world.radio.manner = .closes
+    world.links.probe()
+  }
+  check(world.wait { world.missed == 1 }, "a connection the iPhone closes unanswered is a miss")
+  usleep(1_300_000)
+  check(world.on { world.missed } == 1, "counted once, not again when its time is up")
+
+  // An iPhone that answers the greeting, and then goes silent with a session on it.
+  world = World(answerTimeout: 1)
+  world.on { world.radio.manner = .mute }
+  guard let session = Session.open(world) else { return check(false, "a session gets a stream") }
+  check(world.on { world.answered == 1 && world.missed == 0 }, "the iPhone answered the connection")
+  world.on { world.links.unanswered(on: session.way!.connection) }
+  check(world.on { world.missed } == 1, "a session left unanswered on a silent connection is a miss")
+
+  // A try at the cable that fails gave nothing up, and isn't one.
+  world = World(settleTime: 0.5)
+  world.on { world.cable.manner = .closes }
+  guard let first = Session.open(world) else { return check(false, "a session gets a stream") }
+  world.betterPath(than: first)
+  check(world.wait { world.says("doesn't answer by the cable") == 1 }, "the cable is tried, and fails")
+  check(world.on { world.missed } == 0 && first.echoes("unharmed"), "which isn't a miss: the radio works")
+}
+
 @main
 enum Checks {
   static func main() {
@@ -403,6 +477,8 @@ enum Checks {
       aCableThatIsPulledGivesTheRadioBack()
       noCableNoMove()
       everythingIsDroppedAfterASleep()
+      theLinkAsksOnItsOwnAccount()
+      whatCountsAsAMiss()
       done.wait()
       print(failures == 0 ? "links: ok (\(checks) checks)" : "links: \(failures) of \(checks) failed")
       exit(failures == 0 ? 0 : 1)

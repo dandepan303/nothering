@@ -128,6 +128,7 @@ async def woke(tcp_port):
         check(True, "woke: the next session goes through")
     except Exception as error:
         check(False, f"woke: the next session goes through ({error!r})")
+    check(await until(lambda s: s["inSight"] and s["unanswered"] == 0, 3), f"woke: and the iPhone, having answered, is in sight again ({state()})")
 
 
 async def greet():
@@ -361,6 +362,7 @@ async def silent(tcp_port):
         check(True, "silent: once the iPhone answers again, a new connection carries the next session")
     except Exception as error:
         check(False, f"silent: once the iPhone answers again, a new connection carries the next session ({error!r})")
+    check(await until(lambda s: s["inSight"] and s["unanswered"] == 0, 3), f"silent: and it is in sight, with nothing held against it ({state()})")
 
 
 class EchoDatagrams(asyncio.DatagramProtocol):
@@ -430,6 +432,12 @@ async def main():
     for count in (150, 500, 1000) if MULTIPLEXED else (150,):
         await burst(echo_ports, count, f"burst of {count}", f"burst of {count}")
     check(await until(quiet, 10), "state: nothing is left open after the bursts")
+    # What tells afterwards how full the link got, and whether its local port kept taking clients.
+    now = state()
+    check(now["peak"] >= 100 and 0 <= time.time() - now["peakAt"] < 300, f"state: the most sessions open at once are kept, and when ({now['peak']})")
+    check(0 <= time.time() - now["accepted"] < 60 and now["acceptFailures"] == 0 and now["acceptError"] == 0,
+          f"state: when a client was last taken off the local port, and that none was dropped ({now['acceptFailures']})")
+    check(now["fileLimit"] >= 4096, f"state: how many files the link may hold open ({now['fileLimit']})")
     if PHONE_STATUS:
         # The link's own event stream is a session on the stand-in's side for as long as it is open.
         check(await until(lambda p: p["active"] <= 1, 10, phone), f"state: nothing is left open on the iPhone's side either ({phone()})")
